@@ -1355,8 +1355,13 @@ def browser_disconnect(session_id: str | None = None) -> dict:
     if record and record["transport"] == "cdp":
         from .connection import BrowserClient
 
-        browser = BrowserClient._instances.get(("127.0.0.1", record["port"]))
-        if browser:
+        address = ("127.0.0.1", record["port"])
+        cached = [
+            (key[0], client)
+            for key, client in tuple(BrowserClient._instances.items())
+            if key[1:] == address
+        ]
+        if cached:
             try:
                 asyncio.get_running_loop()
             except RuntimeError:
@@ -1369,11 +1374,20 @@ def browser_disconnect(session_id: str | None = None) -> dict:
                     browser_closed=False,
                     session_id=session_id,
                 )
-            _run_coro(browser.close())
+            BrowserClient._retire_closed_loop_clients()
+            for loop, client in cached:
+                if loop.is_closed():
+                    continue
+                if loop.is_running():
+                    asyncio.run_coroutine_threadsafe(client.close(), loop).result(
+                        timeout=10
+                    )
+                else:
+                    loop.run_until_complete(client.close())
         return {
             "disconnected": True,
             "stopped": True,
-            "was_running": bool(browser),
+            "was_running": bool(cached),
             "browser_closed": False,
             "session_id": session_id,
             "affected_resources": ["current process CDP connections"],
