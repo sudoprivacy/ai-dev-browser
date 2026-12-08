@@ -575,7 +575,7 @@ async def test_context_manager_clears_cache(cleanup_test_chromes):
         assert r == 6
 
     # Cache should be cleared after context manager exit
-    key = (browser.host, port)
+    key = BrowserClient._cache_key(browser.host, port)
     assert key not in BrowserClient._instances
 
 

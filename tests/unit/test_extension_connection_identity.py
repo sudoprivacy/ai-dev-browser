@@ -1,10 +1,67 @@
 """The handshake snapshot and actual driver lifetime must describe one identity."""
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
 
 from ai_dev_browser.core import _session, browser, connection, ext_bridge
+
+
+async def test_browser_connections_are_owned_by_their_event_loop(monkeypatch):
+    class LoopBoundConnection:
+        def __init__(self, url):
+            self.loop = asyncio.get_running_loop()
+            self.closed = False
+
+        async def connect(self):
+            assert asyncio.get_running_loop() is self.loop
+
+        async def send(self, command, **kwargs):
+            command.close()
+            assert asyncio.get_running_loop() is self.loop
+
+        async def disconnect(self):
+            assert asyncio.get_running_loop() is self.loop
+            self.closed = True
+
+    async def refresh(browser):
+        assert asyncio.get_running_loop() is browser.connection.loop
+
+    monkeypatch.setattr(connection, "CDPConnection", LoopBoundConnection)
+    monkeypatch.setattr(connection.BrowserClient, "update_targets", refresh)
+
+    async def connect():
+        return await connection.BrowserClient.connect(
+            "127.0.0.1", 19252, "ws://127.0.0.1:19252/devtools/browser?session=shared"
+        )
+
+    outer = await connect()
+    try:
+
+        async def on_second_loop():
+            inner = await connect()
+            try:
+                assert inner is not outer
+                assert await connect() is inner
+            finally:
+                await inner.close()
+
+        await asyncio.to_thread(asyncio.run, on_second_loop())
+        assert not outer.connection.closed
+        assert await connect() is outer
+
+        monkeypatch.setattr(
+            _session, "read", lambda _: {"transport": "cdp", "port": 19252}
+        )
+        result = await asyncio.to_thread(
+            browser.browser_disconnect, session_id="cdp-test"
+        )
+        assert result["disconnected"] is True
+        assert outer.connection.closed
+    finally:
+        if not outer.connection.closed:
+            await outer.close()
 
 
 @pytest.mark.parametrize("bound", [False, True])

@@ -152,8 +152,18 @@ class BrowserClient:
     tab lifecycle, and cookies.
     """
 
-    # Connection cache: reuse existing BrowserClient for same host:port
-    _instances: dict[tuple[str, int], "BrowserClient"] = {}
+    # A WebSocket and its listener belong to the event loop that opened them.
+    _instances: dict[tuple[asyncio.AbstractEventLoop, str, int], "BrowserClient"] = {}
+
+    @staticmethod
+    def _cache_key(host: str, port: int) -> tuple[asyncio.AbstractEventLoop, str, int]:
+        return asyncio.get_running_loop(), host, port
+
+    @classmethod
+    def _retire_closed_loop_clients(cls) -> None:
+        for key in tuple(cls._instances):
+            if key[0].is_closed():
+                cls._instances.pop(key, None)
 
     def __init__(self, host: str, port: int):
         self.host = host
@@ -174,7 +184,7 @@ class BrowserClient:
     ) -> BrowserClient:
         """Connect to an existing Chrome instance via CDP.
 
-        Reuses existing connection if one is alive for the same host:port.
+        Reuses a live connection for the same host and port on this event loop.
 
         `ws_url` overrides the browser-level WebSocket URL and skips the
         `http://host:port/json/version` discovery — the extension bridge speaks
@@ -182,7 +192,8 @@ class BrowserClient:
         directly. Everything downstream (per-tab connections, Target discovery)
         is identical to a real CDP Chrome.
         """
-        key = (host, port)
+        key = cls._cache_key(host, port)
+        cls._retire_closed_loop_clients()
 
         # Reuse existing connection if alive
         existing = cls._instances.get(key)
@@ -238,7 +249,7 @@ class BrowserClient:
             await self.connection.disconnect()
 
         # Remove from cache
-        key = (self.host, self.port)
+        key = self._cache_key(self.host, self.port)
         if BrowserClient._instances.get(key) is self:
             del BrowserClient._instances[key]
 
@@ -842,7 +853,7 @@ async def graceful_close_browser(
                 await conn.disconnect()
 
         # Remove cached BrowserClient for this port
-        key = (host, port)
+        key = BrowserClient._cache_key(host, port)
         existing = BrowserClient._instances.pop(key, None)
         if existing:
             existing.connection = None  # Already closed
