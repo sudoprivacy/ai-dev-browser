@@ -5,3 +5,4 @@
 *.gif binary
 *.crx binary
 *.sig binary
+.git_archival.txt export-subst

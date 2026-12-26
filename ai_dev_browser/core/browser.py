@@ -929,6 +929,11 @@ def _build_info() -> dict:
             sha = r.stdout.strip()
             if r.returncode == 0 and sha:
                 info["git_commit"] = sha
+        elif (root / ".git_archival.txt").is_file():
+            archived = (root / ".git_archival.txt").read_text(encoding="ascii").strip()
+            match = re.fullmatch(r"node: ([0-9a-f]{40})", archived)
+            if match:
+                info["git_commit"] = match[1][:12]
     except Exception:
         pass  # no git / not a checkout — version alone
     return info

@@ -24,3 +24,14 @@ def test_build_info_has_git_commit_in_a_checkout():
     sha = info.get("git_commit")
     assert sha is not None, "expected a git_commit when run from the repo"
     assert 6 <= len(sha) <= 12 and all(c in "0123456789abcdef" for c in sha)
+
+
+def test_source_archive_identity(tmp_path, monkeypatch):
+    from ai_dev_browser.core import browser
+
+    monkeypatch.setattr(browser, "__file__", str(tmp_path / "pkg/core/browser.py"))
+    metadata = tmp_path / ".git_archival.txt"
+    metadata.write_text("node: malformed")
+    assert "git_commit" not in _build_info()
+    metadata.write_text("node: " + "c" * 40 + "\n")
+    assert _build_info()["git_commit"] == "c" * 12
