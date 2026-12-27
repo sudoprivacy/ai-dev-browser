@@ -379,6 +379,19 @@ The host can configure a signed managed extension directory and Chrome launch
 arguments. The worker does not change Chrome policy or disable its sandbox by
 default. Cloud containers supply their own deployment policy.
 
+For POSIX workers sharing a network namespace, return
+`LaunchOptions(private_cdp=True)` from the host's `Worker.launch_options`.
+This policy is inherited by isolated siblings. Start with `transport="cdp"`.
+Chrome receives an inherited socket on file descriptors 3 and 4. Page views
+and SDK tabs use separate [flattened CDP sessions](https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-attachToTarget)
+on the same pipe. There is no TCP discovery, attachment by port, or input
+replay after a disconnect. A failed pipe requires an explicit browser restart.
+This mode rejects an extension launch or conflicting debugging flags.
+With Xvfb the worker disables abstract and TCP display sockets and the optional
+RFB server. Keep its filesystem socket in a private /tmp mount. Page viewing,
+window snapshots and input remain available. Give only this worker its profile
+mount. The private Chrome transport does not grant access to the host or AI endpoints.
+
 The standalone worker binds loopback by default:
 
 ```sh

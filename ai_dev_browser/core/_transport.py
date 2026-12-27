@@ -11,7 +11,7 @@ import json
 import logging
 import types
 from asyncio import iscoroutinefunction
-from typing import Any, Callable, Generator
+from typing import Any, Callable, Generator, Protocol
 from urllib.parse import urlsplit
 
 import websockets
@@ -179,6 +179,12 @@ def _local_websocket_options(url: str) -> dict:
     return {}
 
 
+class LocalEndpoint(Protocol):
+    """An owned in-process endpoint. Never resolved from a URL or user input."""
+
+    async def open(self) -> Any: ...
+
+
 class CDPConnection:
     """Async WebSocket connection to a CDP endpoint.
 
@@ -186,7 +192,7 @@ class CDPConnection:
     and dispatching CDP events to registered handlers.
     """
 
-    def __init__(self, websocket_url: str):
+    def __init__(self, websocket_url: str | LocalEndpoint):
         self.websocket_url = websocket_url
         self._websocket: websockets.asyncio.client.ClientConnection | None = None
         self._listener_task: asyncio.Task | None = None
@@ -205,12 +211,15 @@ class CDPConnection:
         """Open WebSocket and start listener."""
         if self._websocket and not self._websocket.close_code:
             return  # already connected
-        self._websocket = await websockets.connect(
-            self.websocket_url,
-            ping_timeout=PING_TIMEOUT,
-            max_size=MAX_SIZE,
-            **_local_websocket_options(self.websocket_url),
-        )
+        if isinstance(self.websocket_url, str):
+            self._websocket = await websockets.connect(
+                self.websocket_url,
+                ping_timeout=PING_TIMEOUT,
+                max_size=MAX_SIZE,
+                **_local_websocket_options(self.websocket_url),
+            )
+        else:
+            self._websocket = await self.websocket_url.open()
         self._listener_task = asyncio.ensure_future(self._listener())
         await self._register_handlers()
 

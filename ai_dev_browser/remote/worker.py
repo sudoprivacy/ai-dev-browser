@@ -44,6 +44,7 @@ from ai_dev_browser.remote.window_stream import WindowStream
 
 from .existing import ExistingExtension
 from .launch import LaunchOptions
+from .chromium_pipe import ChromePipe
 from .profile_lease import ProfileLease
 from .native_window import NativeWindowError, helper_configuration, process_identity
 
@@ -94,6 +95,7 @@ class Worker:
         self.binding = None
         self.browser = None
         self.pending_launch = None
+        self._pipe = None
         self.session = None
         self.http = None
         self.display = None
@@ -383,6 +385,7 @@ class Worker:
                     self.session
                     and self.display
                     and not is_transitioning
+                    and self._pipe is None
                     and WindowStream.available()
                 ),
                 "persistentProfile": True,
@@ -413,7 +416,7 @@ class Worker:
     async def open_window_stream(self):
         if not self.display or not self.browser or self.browser["headless"]:
             raise ControlError("browser_window_view_unavailable")
-        if not WindowStream.available():
+        if self._pipe is not None or not WindowStream.available():
             raise ControlError("browser_window_stream_unavailable")
         return await WindowStream(self.display.display).start()
 
@@ -738,12 +741,18 @@ class Worker:
                 raise ControlError("browser_restart_required")
             return
         options = self.launch_options(action)
+        if options.private_cdp and (
+            transport != "cdp" or self.pending_launch or self._pipe
+        ):
+            raise ControlError("private_browser_launch_required")
         width, height = options.size
         if not is_headless and self.display_mode == "x11":
             if os.name == "nt":
                 raise ControlError("managed_window_view_requires_linux")
             if self.display is None:
-                self.display = XDisplay(width=width, height=height)
+                self.display = XDisplay(
+                    width=width, height=height, private=options.private_cdp
+                )
                 await self.display.start()
         await current()
         profile = self.root / "chrome"
@@ -836,7 +845,28 @@ class Worker:
             launched = connected
         else:
             self.files.configure_managed_profile(profile)
-            launched = await asyncio.to_thread(browser_start, **arguments)
+            if options.private_cdp:
+                try:
+                    self._pipe = await ChromePipe.start(
+                        profile,
+                        chrome_path=self.chrome_path,
+                        headless=is_headless,
+                        extra_args=arguments["extra_args"],
+                        stealth=options.stealth,
+                        override_default_args=arguments["override_default_args"],
+                        locale=options.locale,
+                        display=arguments.get("display"),
+                    )
+                except BaseException as exc:
+                    if self.display:
+                        await self.display.close()
+                        self.display = None
+                    if not isinstance(exc, Exception):
+                        raise
+                    raise ControlError("browser_start_failed") from exc
+                launched = self._pipe.identity()
+            else:
+                launched = await asyncio.to_thread(browser_start, **arguments)
         if "error" in launched:
             diagnostic = self.root / "launch-failure.json"
             diagnostic.write_text(
@@ -879,11 +909,12 @@ class Worker:
             self.control.error = "browser_restart_requires_observation"
             self.save()
             raise
-        client = await (
-            connect_extension(launched["session_id"])
-            if transport == "extension"
-            else connect_browser(session_id=launched["session_id"])
-        )
+        if self._pipe:
+            client = self._pipe.client
+        elif transport == "extension":
+            client = await connect_extension(launched["session_id"])
+        else:
+            client = await connect_browser(session_id=launched["session_id"])
         self.session = BrowserSession(
             client, self.http, control=self.control, files=self.files, options=options
         )
@@ -917,7 +948,10 @@ class Worker:
         self.window_viewers.clear()
         self.window_frame = None
         record = self.browser or self.pending_launch
-        if record and not record.get("external_attachment"):
+        if self._pipe:
+            await self._pipe.stop()
+            self._pipe = None
+        elif record and not record.get("external_attachment"):
             session_id = record.get("session_id")
             if not session_id:
                 raise ControlError("managed_browser_reconnect_required")

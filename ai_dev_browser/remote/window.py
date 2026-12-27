@@ -21,7 +21,7 @@ class XDisplay:
     It manages keyboard focus and native windows; viewers do not own its life.
     """
 
-    def __init__(self, width=1280, height=900):
+    def __init__(self, width=1280, height=900, *, private=False):
         if os.name != "posix" or any(
             not shutil.which(tool) for tool in ("Xvfb", "openbox", "xprop")
         ):
@@ -29,6 +29,7 @@ class XDisplay:
         if not 320 <= width <= 8192 or not 240 <= height <= 8192:
             raise ValueError("Invalid display dimensions")
         self.width, self.height = width, height
+        self.private = private
         self.server = self.manager = None
         self.display = None
         self._manager_reader = None
@@ -50,6 +51,9 @@ class XDisplay:
                 f"{self.width}x{self.height}x24",
                 "-nolisten",
                 "tcp",
+                # On Linux, "local" selects the abstract socket visible across
+                # the Pod. Keep the socket in the worker's own /tmp mount.
+                *(["-nolisten", "local"] if self.private else []),
                 # Readiness probes may be the first and last X client before
                 # Openbox connects. Keep this owned server generation alive
                 # across that gap; close() owns its complete lifetime.

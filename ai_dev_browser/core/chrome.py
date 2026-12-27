@@ -15,6 +15,7 @@ import os
 import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -157,6 +158,7 @@ def launch_chrome(
     stealth: bool = True,
     chrome_path: str | None = None,
     display: str | None = None,
+    debug_socket: int | None = None,
 ) -> subprocess.Popen:
     """
     Launch Chrome with remote debugging enabled.
@@ -167,6 +169,7 @@ def launch_chrome(
     Args:
         chrome_path: Explicit Chrome executable; otherwise use find_chrome.
         port: Remote debugging port (default: DEFAULT_DEBUG_PORT)
+        debug_socket: Owned POSIX socket descriptor for private CDP. Disables TCP.
         headless: Run in headless mode. Accepts:
             - `False` (default): windowed Chrome with a visible UI.
             - `True` / `"new"`: Chrome's new headless mode
@@ -249,7 +252,7 @@ def launch_chrome(
     # Build Chrome arguments (cross-platform)
     args = [
         chrome_path,
-        f"--remote-debugging-port={port}",
+        *([f"--remote-debugging-port={port}"] if debug_socket is None else []),
         f"--user-data-dir={user_data_dir}",
         "--remote-allow-origins=*",  # Allow CDP connections for in-use detection
         "--no-first-run",
@@ -340,13 +343,26 @@ def launch_chrome(
     if start_url:
         args.append(start_url)
 
+    if debug_socket is not None:
+        if os.name != "posix":
+            raise ValueError("Private Chrome pipes require POSIX")
+        if any(a.lstrip("-").lower().startswith("remote-debugging-") for a in args[1:]):
+            raise ValueError("Conflicting managed debugging options")
+        args.insert(1, "--remote-debugging-pipe")
+        return _spawn_chrome(
+            args, silent_stderr, display=display, debug_socket=debug_socket
+        )
     if display is not None:
         return _spawn_chrome(args, silent_stderr=silent_stderr, display=display)
     return _spawn_chrome(args, silent_stderr=silent_stderr)
 
 
 def _spawn_chrome(
-    args: list[str], silent_stderr: bool = False, *, display: str | None = None
+    args: list[str],
+    silent_stderr: bool = False,
+    *,
+    display: str | None = None,
+    debug_socket: int | None = None,
 ) -> subprocess.Popen:
     """Shared detached process primitive for CDP and configured-profile startup."""
     # Start Chrome process
@@ -372,6 +388,17 @@ def _spawn_chrome(
         if display is not None:
             popen_kwargs["env"] = {**os.environ, "DISPLAY": display}
         logger.debug("Launching Chrome executable %s", args[0])
+        if debug_socket is not None:
+            # Popen closes every unrelated descriptor. execv preserves the
+            # child's PID, so shutdown always uses the original process handle.
+            popen_kwargs["stdin"] = debug_socket
+            args = [
+                sys.executable,
+                "-I",
+                "-S",
+                str(Path(__file__).with_name("_pipe_exec.py")),
+                *args,
+            ]
         process = subprocess.Popen(args, **popen_kwargs)  # type: ignore[call-overload]
 
         logger.debug(f"Chrome process created, PID: {process.pid}")

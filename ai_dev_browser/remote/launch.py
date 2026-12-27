@@ -10,8 +10,11 @@ class LaunchOptions:
     locale: str | None = None
     chrome_args: tuple[str, ...] = ()
     stealth: bool = False
+    private_cdp: bool = False
 
     def __post_init__(self):
+        if type(self.private_cdp) is not bool:
+            raise ValueError("Explicit private CDP mode required")
         width, height = self.size
         if (
             type(width) is not int

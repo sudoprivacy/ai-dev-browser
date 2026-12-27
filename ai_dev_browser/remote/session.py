@@ -130,6 +130,12 @@ class BrowserSession:
         self._frame = None
         self.control.change_target()
 
+    async def _open_channel(self, connection):
+        endpoint = connection.websocket_url
+        if not isinstance(endpoint, str):
+            return await endpoint.open()
+        return await self.http.ws_connect(endpoint, max_msg_size=MAX_SIZE)
+
     async def _connect_page(self):
         if not self.target_id:
             raise ControlError("browser_target_required")
@@ -144,9 +150,7 @@ class BrowserSession:
             )
             if tab is None:
                 raise ControlError("browser_target_closed")
-            ws = await self.http.ws_connect(
-                tab._connection.websocket_url, max_msg_size=MAX_SIZE
-            )
+            ws = await self._open_channel(tab._connection)
             self._page = CDP(ws, self._event)
             await self._page.call("Page.enable")
             if self._options.timezone:
@@ -355,9 +359,7 @@ class BrowserSession:
 
     async def _connect_browser(self):
         if self._browser is None:
-            ws = await self.http.ws_connect(
-                self.browser.connection.websocket_url, max_msg_size=MAX_SIZE
-            )
+            ws = await self._open_channel(self.browser.connection)
             self._browser = CDP(ws)
         return self._browser
 
@@ -1115,9 +1117,7 @@ class BrowserSession:
             elif not self._dialog:
                 focused = []
                 for tab in self.browser.tabs:
-                    ws = await self.http.ws_connect(
-                        tab._connection.websocket_url, max_msg_size=MAX_SIZE
-                    )
+                    ws = await self._open_channel(tab._connection)
                     page = CDP(ws)
                     try:
                         result = await page.call(

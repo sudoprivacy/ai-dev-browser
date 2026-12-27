@@ -21,7 +21,7 @@ from ai_dev_browser.cdp import (
 )
 
 from ._tab import Tab
-from ._transport import CDPConnection
+from ._transport import CDPConnection, LocalEndpoint
 
 from .config import (
     DEFAULT_DEBUG_HOST,
@@ -312,6 +312,9 @@ class BrowserClient:
         # Fallback: return last tab
         return self.targets[-1] if self.targets else None
 
+    def _page_endpoint(self, tid: str) -> str | LocalEndpoint:
+        return f"ws://{self.host}:{self.port}/devtools/page/{tid}{self._session_query}"
+
     async def update_targets(self):
         """Sync target list with Chrome."""
         result = await self.connection.send(cdp_target.get_targets())
@@ -329,7 +332,7 @@ class BrowserClient:
                         break
             else:
                 # Create new Tab for this target
-                ws = f"ws://{self.host}:{self.port}/devtools/page/{tid}{self._session_query}"
+                ws = self._page_endpoint(tid)
                 tab = Tab(ws, target=info, browser=self)
                 self.targets.append(tab)
 

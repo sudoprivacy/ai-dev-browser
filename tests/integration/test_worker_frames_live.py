@@ -10,6 +10,7 @@ from aiohttp import web
 import pytest
 
 from ai_dev_browser.core import js_evaluate
+from ai_dev_browser.remote.launch import LaunchOptions
 from ai_dev_browser.remote.worker import Worker, application
 from .test_extension_frames_live import owned_frame_id, wait_value
 
@@ -26,7 +27,12 @@ async def child_heading(tab):
     )["result"]
 
 
-@pytest.mark.parametrize("transport", ["cdp", "extension"])
+class PipeWorker(Worker):
+    def launch_options(self, action):
+        return LaunchOptions(private_cdp=True)
+
+
+@pytest.mark.parametrize("transport", ["cdp", "extension", "pipe"])
 async def test_worker_mcp_child_frames_keep_target_and_control(
     tmp_path, frame_site, transport
 ):
@@ -35,7 +41,10 @@ async def test_worker_mcp_child_frames_keep_target_and_control(
         pytest.skip("Signed managed Chrome fixture required")
     proof = {"passed": False, "transport": transport, "actualHttpMcp": True}
     host_token, ai_token = secrets.token_hex(32), secrets.token_hex(32)
-    worker = Worker(
+    if transport == "pipe" and os.name != "posix":
+        pytest.skip("POSIX pipe")
+    worker_type = PipeWorker if transport == "pipe" else Worker
+    worker = worker_type(
         tmp_path / "worker",
         host_token,
         ai_token,
@@ -44,7 +53,7 @@ async def test_worker_mcp_child_frames_keep_target_and_control(
         chrome_args=[
             "--host-resolver-rules=MAP *.test 127.0.0.1",
             "--proxy-server=direct://",
-            *(["--no-sandbox"] if os.name != "nt" else []),
+            *(["--no-sandbox"] if os.name != "nt" and transport != "pipe" else []),
         ],
     )
     runner = web.AppRunner(application(worker))
@@ -137,7 +146,11 @@ async def test_worker_mcp_child_frames_keep_target_and_control(
         try:
             await host({"kind": "state"})
             state = await agent(
-                {"kind": "start", "isHeadless": True, "transport": transport}
+                {
+                    "kind": "start",
+                    "isHeadless": True,
+                    "transport": "cdp" if transport == "pipe" else transport,
+                }
             )
             async with http.post(
                 origin + "/mcp",
