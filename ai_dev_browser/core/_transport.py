@@ -262,6 +262,9 @@ class CDPConnection:
         self._pending[tx.id] = tx
         try:
             await self._websocket.send(tx.message)
+        except asyncio.CancelledError:
+            self._pending.pop(tx.id, None)
+            raise
         except Exception as e:
             self._pending.pop(tx.id, None)
             # Connection is broken — force reconnect so next call works
@@ -271,6 +274,9 @@ class CDPConnection:
         effective_timeout = timeout if timeout is not None else COMMAND_TIMEOUT
         try:
             return await asyncio.wait_for(tx, timeout=effective_timeout)
+        except asyncio.CancelledError:
+            self._pending.pop(tx.id, None)
+            raise
         except asyncio.TimeoutError:
             self._pending.pop(tx.id, None)
             logger.debug("CDP command timed out (%s), forcing reconnect", tx.method)
@@ -464,7 +470,10 @@ class CDPConnection:
             if "id" in message:
                 # Response to a command
                 tx = self._pending.pop(message["id"], None)
-                if tx:
+                # wait_for may have cancelled the Future before the sending
+                # task gets to remove it. Late replies belong to that caller
+                # alone and must never terminate the shared reader.
+                if tx is not None and not tx.done():
                     tx(**message)
             else:
                 # CDP event
