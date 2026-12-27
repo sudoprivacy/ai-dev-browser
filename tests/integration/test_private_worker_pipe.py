@@ -8,6 +8,9 @@ import pytest
 from ai_dev_browser.remote.control import ControlError
 from ai_dev_browser.remote.launch import LaunchOptions
 from ai_dev_browser.remote.worker import Worker
+from .test_worker_frames_live import exercise_worker_frames
+
+pytest_plugins = ["tests.integration.test_extension_frames_live"]
 
 pytestmark = [
     pytest.mark.asyncio,
@@ -91,3 +94,7 @@ async def test_private_worker_rejects_alternate_debugging_and_extension(tmp_path
         assert not worker.browser and not worker.pending_launch
     finally:
         await worker.close()
+
+
+async def test_private_worker_child_frame_control(tmp_path, frame_site):
+    await exercise_worker_frames(tmp_path, frame_site, "cdp", PrivateWorker)

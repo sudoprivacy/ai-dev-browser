@@ -10,7 +10,6 @@ from aiohttp import web
 import pytest
 
 from ai_dev_browser.core import js_evaluate
-from ai_dev_browser.remote.launch import LaunchOptions
 from ai_dev_browser.remote.worker import Worker, application
 from .test_extension_frames_live import owned_frame_id, wait_value
 
@@ -27,23 +26,19 @@ async def child_heading(tab):
     )["result"]
 
 
-class PipeWorker(Worker):
-    def launch_options(self, action):
-        return LaunchOptions(private_cdp=True)
-
-
-@pytest.mark.parametrize("transport", ["cdp", "extension", "pipe"])
+@pytest.mark.parametrize("transport", ["cdp", "extension"])
 async def test_worker_mcp_child_frames_keep_target_and_control(
     tmp_path, frame_site, transport
 ):
+    await exercise_worker_frames(tmp_path, frame_site, transport, Worker)
+
+
+async def exercise_worker_frames(tmp_path, frame_site, transport, worker_type):
     extension = Path("/opt/browser/extension")
     if transport == "extension" and not (extension / "identity.json").is_file():
         pytest.skip("Signed managed Chrome fixture required")
     proof = {"passed": False, "transport": transport, "actualHttpMcp": True}
     host_token, ai_token = secrets.token_hex(32), secrets.token_hex(32)
-    if transport == "pipe" and os.name != "posix":
-        pytest.skip("POSIX pipe")
-    worker_type = PipeWorker if transport == "pipe" else Worker
     worker = worker_type(
         tmp_path / "worker",
         host_token,
@@ -53,7 +48,7 @@ async def test_worker_mcp_child_frames_keep_target_and_control(
         chrome_args=[
             "--host-resolver-rules=MAP *.test 127.0.0.1",
             "--proxy-server=direct://",
-            *(["--no-sandbox"] if os.name != "nt" and transport != "pipe" else []),
+            *(["--no-sandbox"] if os.name != "nt" and worker_type is Worker else []),
         ],
     )
     runner = web.AppRunner(application(worker))
@@ -146,11 +141,7 @@ async def test_worker_mcp_child_frames_keep_target_and_control(
         try:
             await host({"kind": "state"})
             state = await agent(
-                {
-                    "kind": "start",
-                    "isHeadless": True,
-                    "transport": "cdp" if transport == "pipe" else transport,
-                }
+                {"kind": "start", "isHeadless": True, "transport": transport}
             )
             async with http.post(
                 origin + "/mcp",
