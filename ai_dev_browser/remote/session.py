@@ -24,12 +24,19 @@ from .control import (
     SharedViewer,
     check_effect_authorization,
 )
+from .launch import LaunchOptions
 from .page import PageDrag, PageView
 
 
 class BrowserSession:
     def __init__(
-        self, browser, http: aiohttp.ClientSession, *, control=None, files=None
+        self,
+        browser,
+        http: aiohttp.ClientSession,
+        *,
+        control=None,
+        files=None,
+        options: LaunchOptions = LaunchOptions(),
     ):
         self.browser = browser
         self.http = http
@@ -40,7 +47,8 @@ class BrowserSession:
         self._dialog = None
         self.files = files
         self._file_chooser = None
-        self._size = (1280, 900)
+        self._options = options
+        self._size = options.size
         self._viewers: set[str] = set()
         self._frame: dict[str, Any] | None = None
         self._frame_time = 0.0
@@ -141,6 +149,19 @@ class BrowserSession:
             )
             self._page = CDP(ws, self._event)
             await self._page.call("Page.enable")
+            if self._options.timezone:
+                await self._page.call(
+                    "Emulation.setTimezoneOverride",
+                    {"timezoneId": self._options.timezone},
+                )
+            if self._options.locale:
+                try:
+                    await self._page.call(
+                        "Emulation.setLocaleOverride", {"locale": self._options.locale}
+                    )
+                except BrowserViewError:
+                    # Some targets already inherit the browser locale.
+                    pass
         # A lost input socket is not silently reconnected/replayed.
         if self._page.disconnected:
             raise ControlError("browser_disconnected")

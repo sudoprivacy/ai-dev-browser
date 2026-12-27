@@ -15,9 +15,38 @@ import logging
 import platform
 import subprocess
 import sys
+import threading
 
 
 logger = logging.getLogger(__name__)
+
+
+_children: dict[int, subprocess.Popen] = {}
+_children_lock = threading.Lock()
+
+
+def remember_child(child: subprocess.Popen) -> None:
+    """Retain only this interpreter's Chrome handles, never arbitrary PIDs."""
+    with _children_lock:
+        for pid in list(_children):
+            if _children[pid].poll() is not None:
+                del _children[pid]
+        _children[child.pid] = child
+
+
+def collect_child(pid: int, timeout: float = 0.0) -> None:
+    """Reap a direct child without consuming another process owner's exit."""
+    with _children_lock:
+        child = _children.get(pid)
+    if child is None:
+        return
+    try:
+        child.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return
+    with _children_lock:
+        if _children.get(pid) is child:
+            del _children[pid]
 
 
 def no_console_options() -> dict:
@@ -156,6 +185,7 @@ def _kill_process_tree(pid: int) -> bool:
 
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(os.getpgid(pid), signal.SIGKILL)  # type: ignore[attr-defined]
+        collect_child(pid, timeout=0.5)
         return True
     except Exception as e:
         logger.warning(f"Failed to kill process tree for PID {pid}: {e}")

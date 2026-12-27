@@ -43,6 +43,7 @@ from ai_dev_browser.remote.window import WindowView, XDisplay
 from ai_dev_browser.remote.window_stream import WindowStream
 
 from .existing import ExistingExtension
+from .launch import LaunchOptions
 from .profile_lease import ProfileLease
 from .native_window import NativeWindowError, helper_configuration, process_identity
 
@@ -124,6 +125,36 @@ class Worker:
             self.control.controller = saved.get("controller")
             self.control.state = "error"
             self.control.error = "browser_restart_requires_observation"
+
+    def isolated(self, root):
+        """Create a sibling with its own profile, control state and journal.
+
+        Share the host's HTTP client and extension lease directory. The host
+        remains responsible for the lifetime of that client.
+        """
+        root = pathlib.Path(root)
+        if root.resolve() == self.root.resolve():
+            raise ValueError("Each isolated worker requires a separate root")
+        child = type(self)(
+            root,
+            self.host_token,
+            self.ai_token,
+            chrome_path=self.chrome_path,
+            display_mode=self.display_mode,
+            extension_directory=self.extension_directory,
+            chrome_args=self.chrome_args,
+            existing_extension_root=(
+                self.existing_extension.root if self.existing_extension else None
+            ),
+            require_agent_authorization=self.require_agent_authorization,
+            require_host_authorization=self.require_host_authorization,
+        )
+        child.http = self.http
+        return child
+
+    def launch_options(self, action) -> LaunchOptions:
+        """Hosts may customize managed launches without changing shared defaults."""
+        return LaunchOptions()
 
     def save(self, *, controller=None, state=None):
         if self.binding is None:
@@ -706,11 +737,13 @@ class Worker:
             ):
                 raise ControlError("browser_restart_required")
             return
+        options = self.launch_options(action)
+        width, height = options.size
         if not is_headless and self.display_mode == "x11":
             if os.name == "nt":
                 raise ControlError("managed_window_view_requires_linux")
             if self.display is None:
-                self.display = XDisplay()
+                self.display = XDisplay(width=width, height=height)
                 await self.display.start()
         await current()
         profile = self.root / "chrome"
@@ -725,14 +758,18 @@ class Worker:
             "transport": transport,
             "chrome_path": self.chrome_path,
             "silent_stderr": True,
-            "stealth": False,
-            "extra_args": self.chrome_args.copy(),
+            "stealth": options.stealth,
+            "extra_args": [*self.chrome_args, *options.chrome_args],
         }
+        if options.timezone:
+            arguments["timezone"] = options.timezone
+        if options.locale:
+            arguments["locale"] = options.locale
         if self.display is not None:
             arguments["display"] = self.display.display
         if not is_headless:
             arguments["extra_args"] += [
-                "--window-size=1280,900",
+                f"--window-size={width},{height}",
                 "--start-maximized",
                 "--disable-backgrounding-occluded-windows",
                 "--disable-renderer-backgrounding",
@@ -848,7 +885,7 @@ class Worker:
             else connect_browser(session_id=launched["session_id"])
         )
         self.session = BrowserSession(
-            client, self.http, control=self.control, files=self.files
+            client, self.http, control=self.control, files=self.files, options=options
         )
         try:
             await current()
