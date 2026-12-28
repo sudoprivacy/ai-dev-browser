@@ -14,6 +14,7 @@ from typing import Any
 import aiohttp
 
 from ai_dev_browser.core._transport import MAX_SIZE, ProtocolException
+from ai_dev_browser.core.tabs import wait_for_tab_closed
 
 from .authorized_page import navigation_cookie
 from .cdp import CDP, BrowserViewError
@@ -102,8 +103,11 @@ class BrowserSession:
             logging.getLogger(__name__).warning("Browser debugger detached: %s", params)
             self._frame = None
 
-    async def _refresh(self):
-        await self.browser.update_targets()
+    async def _refresh(self, *, closing=None):
+        if closing is None:
+            await self.browser.update_targets()
+        elif not await wait_for_tab_closed(self.browser, closing):
+            raise ControlError("browser_tab_close_unconfirmed")
         tabs = [
             {
                 "id": str(tab._target.target_id),
@@ -694,7 +698,7 @@ class BrowserSession:
                         await page.call("Page.bringToFront")
                     else:
                         await browser.call("Target.closeTarget", {"targetId": target})
-                        await self._refresh()
+                        await self._refresh(closing=target)
                 return
             page = await self._connect_page()
             await self._configure_downloads(
