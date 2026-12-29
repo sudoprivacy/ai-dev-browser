@@ -320,3 +320,178 @@ async def test_epoch_capability_requires_personal_attachment_configuration(tmp_p
         assert state["capabilities"]["existingExtensionEpochCheck"] is False
     finally:
         await worker.close()
+
+
+@pytest.mark.parametrize(
+    "requested,unconfirmed,expected",
+    [
+        ({"controlEpoch": 3, "targetEpoch": 7}, False, "stale_browser_operation"),
+        ({"controlEpoch": 4, "targetEpoch": 6}, False, "stale_browser_operation"),
+        ({"controlEpoch": 4}, False, "invalid_browser_epoch"),
+        ({"controlEpoch": False, "targetEpoch": 7}, False, "invalid_browser_epoch"),
+        (
+            {"controlEpoch": 4, "targetEpoch": 7},
+            True,
+            "browser_managed_start_unavailable",
+        ),
+        ({"controlEpoch": 4, "targetEpoch": 7}, False, "owned_start_probe"),
+        ({}, False, "owned_start_probe"),
+    ],
+)
+async def test_managed_start_claims_only_the_supplied_idle_epochs(
+    tmp_path, requested, unconfirmed, expected
+):
+    worker = Worker(tmp_path, "host", "agent", require_host_authorization=True)
+    worker.control.epoch, worker.control.target_epoch = 4, 7
+    entered = []
+
+    async def current():
+        return None
+
+    async def start(action, actor, *, before_effect):
+        entered.append((action, actor))
+        raise ControlError("owned_start_probe")
+
+    worker._start_browser = start
+    if unconfirmed:
+        worker.pending_launch = {"session_id": "owned-unconfirmed"}
+    action = {"kind": "start", "isHeadless": True, "transport": "cdp", **requested}
+    before = worker.control.snapshot()
+    try:
+        with pytest.raises(ControlError, match=expected):
+            await worker.invoke("user-controller", action, before_effect=current)
+        if expected == "owned_start_probe":
+            assert entered == [(action, "user-controller")]
+        else:
+            assert not entered and worker.control.snapshot() == before
+    finally:
+        worker.pending_launch = None
+        await worker.close()
+
+
+async def test_managed_start_rechecks_original_epochs_after_lifecycle_lock_wait(
+    tmp_path,
+):
+    worker = Worker(tmp_path, "host", "agent", require_host_authorization=True)
+    worker.control.epoch, worker.control.target_epoch = 4, 7
+    checked = asyncio.Event()
+    entered = []
+
+    async def current():
+        checked.set()
+
+    async def start(action, actor, *, before_effect):
+        entered.append(action)
+        raise ControlError("owned_start_probe")
+
+    worker._start_browser = start
+    action = {
+        "kind": "start",
+        "isHeadless": True,
+        "transport": "cdp",
+        "controlEpoch": 4,
+        "targetEpoch": 7,
+    }
+    try:
+        async with worker.lifecycle:
+            running = asyncio.create_task(
+                worker.invoke("user-controller", action, before_effect=current)
+            )
+            await checked.wait()
+            assert worker.lifecycle_changes == 1
+            worker.control.change_target()
+        with pytest.raises(ControlError, match="stale_browser_operation"):
+            await running
+        assert not entered
+    finally:
+        await worker.close()
+
+
+async def test_managed_start_capability_tracks_ownership_and_unconfirmed_launch(
+    tmp_path,
+):
+    worker = Worker(tmp_path, "host", "agent", require_host_authorization=True)
+    worker.bind({"orgId": "org", "userId": "member", "sessionId": "conversation"})
+
+    async def current():
+        return None
+
+    async def available(controller):
+        return (await worker.state(controller, before_effect=current))["capabilities"][
+            "managedStartWithEpochs"
+        ]
+
+    try:
+        assert await available("user-controller") is True
+        worker.pending_launch = {"session_id": "owned-unconfirmed"}
+        assert await available("user-controller") is False
+        worker.pending_launch = None
+        worker.control.state = "human"
+        worker.control.controller = "user-other"
+        assert await available("user-controller") is False
+        assert await available("user-other") is True
+        async with worker.changing_lifecycle():
+            assert await available("user-other") is False
+    finally:
+        worker.pending_launch = None
+        await worker.close()
+
+
+@pytest.mark.parametrize(
+    "wire", [{}, {"controlEpoch": 1, "targetEpoch": 2}, {"targetEpoch": "old"}]
+)
+async def test_ai_start_keeps_its_original_epoch_omission_contract(tmp_path, wire):
+    worker = Worker(tmp_path, "host", "agent", require_agent_authorization=True)
+    reached = []
+
+    async def current():
+        return None
+
+    async def start(action, actor, *, before_effect):
+        reached.append((action, actor))
+        raise ControlError("owned_ai_start_probe")
+
+    worker._start_browser = start
+    action = {"kind": "start", "isHeadless": True, "transport": "cdp", **wire}
+    original = worker.control.snapshot()
+    try:
+        with pytest.raises(ControlError, match="^owned_ai_start_probe$"):
+            await worker.agent(action, before_effect=current)
+        assert reached == [(action, "ai")] and worker.control.snapshot() == original
+    finally:
+        await worker.close()
+
+
+async def test_uncertain_empty_managed_allocation_requires_original_recovery(tmp_path):
+    worker = Worker(tmp_path, "host", "agent", require_host_authorization=True)
+    worker.bind({"orgId": "org", "userId": "member", "sessionId": "conversation"})
+    worker.control.state = "error"
+    worker.control.error = "browser_start_uncertain"
+    reached = []
+
+    async def current():
+        return None
+
+    async def start(action, actor, *, before_effect):
+        reached.append(action)
+
+    worker._start_browser = start
+    original = worker.control.snapshot()
+    try:
+        state = await worker.state("user-controller", before_effect=current)
+        assert state["capabilities"]["managedStartWithEpochs"] is False
+        with pytest.raises(ControlError, match="^browser_managed_start_unavailable$"):
+            await worker.invoke(
+                "user-controller",
+                {
+                    "kind": "start",
+                    "isHeadless": True,
+                    "transport": "cdp",
+                    "controlEpoch": worker.control.epoch,
+                    "targetEpoch": worker.control.target_epoch,
+                },
+                before_effect=current,
+            )
+        assert reached == [] and worker.control.snapshot() == original
+    finally:
+        await worker.close()
