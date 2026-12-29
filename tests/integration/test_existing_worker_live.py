@@ -20,6 +20,7 @@ import psutil
 import pytest
 
 from ai_dev_browser.core import js_evaluate, page_goto
+from tests.integration.managed_start_journey import managed_personal_roundtrip
 
 
 @pytest.mark.parametrize(
@@ -90,6 +91,9 @@ async def test_existing_profile_worker_handoff_and_disconnect(
                     str(port),
                     "--existing-extension-root",
                     str(lease_root),
+                    # Match the existing Linux Chrome fixtures: hosted/container
+                    # runners do not provide the browser's user-namespace sandbox.
+                    *(["--chrome-arg=--no-sandbox"] if sys.platform == "linux" else []),
                     env=env,
                     stdout=log,
                     stderr=log,
@@ -138,6 +142,10 @@ async def test_existing_profile_worker_handoff_and_disconnect(
                     await asyncio.sleep(0.05)
             assert initial["session"]["state"] == "stopped"
             assert initial["session"]["capabilities"]["existingExtension"] is True
+            assert (
+                initial["session"]["capabilities"]["existingExtensionEpochCheck"]
+                is True
+            )
             return invoke
 
         def epochs(reply):
@@ -152,6 +160,55 @@ async def test_existing_profile_worker_handoff_and_disconnect(
             ]
             assert selected and selected["sessionId"].startswith("extension-")
             assert selected["profileId"]
+            original = await first({"kind": "state"})
+            original_epochs = epochs(original)
+            invalid_pairs = [
+                (
+                    {
+                        **original_epochs,
+                        "controlEpoch": original_epochs["controlEpoch"] + 1,
+                    },
+                    "stale_browser_operation",
+                ),
+                (
+                    {
+                        **original_epochs,
+                        "targetEpoch": original_epochs["targetEpoch"] + 1,
+                    },
+                    "stale_browser_operation",
+                ),
+                (
+                    {"controlEpoch": original_epochs["controlEpoch"]},
+                    "invalid_browser_epoch",
+                ),
+                (
+                    {"targetEpoch": original_epochs["targetEpoch"]},
+                    "invalid_browser_epoch",
+                ),
+                ({**original_epochs, "controlEpoch": True}, "invalid_browser_epoch"),
+                ({**original_epochs, "targetEpoch": "0"}, "invalid_browser_epoch"),
+            ]
+            for pair, error in invalid_pairs:
+                rejected = await first(
+                    {"kind": "connect-existing-extension", **selected, **pair},
+                    expected=409,
+                )
+                assert rejected["error"] == error
+                unchanged = await first({"kind": "state"})
+                assert epochs(unchanged) == original_epochs
+                assert unchanged["session"]["state"] == "stopped"
+                assert (
+                    unchanged["session"]["browserSessionId"]
+                    == original["session"]["browserSessionId"]
+                )
+                assert unchanged["session"]["personalExtension"] is None
+            assert not lease_root.exists(), (
+                "Rejected attach acquired a personal profile lease"
+            )
+            cookie_after_refusals = await live_extension.call(
+                js_evaluate, expression="document.cookie"
+            )
+            assert "personal_login=" + nonce in cookie_after_refusals["result"]
             # AI has no attachment capability; a host explicitly chooses it.
             await first(
                 {"kind": "connect-existing-extension", **selected},
@@ -167,7 +224,18 @@ async def test_existing_profile_worker_handoff_and_disconnect(
                 expected=409,
             )
             assert wrong_profile["error"] == "browser_existing_extension_changed"
-            attached = await first({"kind": "connect-existing-extension", **selected})
+            managed_roundtrip = await managed_personal_roundtrip(
+                first,
+                live_extension,
+                selected,
+                url,
+                headless=_visibility == "headless",
+                nonce=nonce,
+            )
+            current = await first({"kind": "state"})
+            attached = await first(
+                {"kind": "connect-existing-extension", **selected, **epochs(current)}
+            )
             state = attached["session"]
             assert state["state"] == "human" and state["isController"]
             assert state["browserSessionId"] == selected["sessionId"]
@@ -359,6 +427,12 @@ async def test_existing_profile_worker_handoff_and_disconnect(
                     live_extension.chrome_pid
                 ),
                 "realWorkerCrashRecoveredWithoutClosingChrome": True,
+                "epochCapabilityAdvertised": True,
+                "invalidAttachPairsRejected": len(invalid_pairs),
+                "refusedAttachPreservedControlAndProfileLease": True,
+                "freshOriginalPairAttached": True,
+                "legacyPairOmissionStillSupported": True,
+                "managedStartRoundtrip": managed_roundtrip,
             }
             (tmp_path / "existing-worker-evidence.json").write_text(
                 json.dumps(evidence, indent=2), encoding="utf-8"
