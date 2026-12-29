@@ -15,7 +15,7 @@ import re
 import secrets
 import sys
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from urllib.parse import unquote
 
 import aiohttp
@@ -46,6 +46,8 @@ from .existing import ExistingExtension
 from .launch import LaunchOptions
 from .profile_lease import ProfileLease
 from .native_window import NativeWindowError, helper_configuration, process_identity
+from .worker_input import WorkerHostInput
+from .worker_replay import WorkerReplayOperations
 
 
 class Worker:
@@ -62,6 +64,7 @@ class Worker:
         existing_extension_root=None,
         require_agent_authorization=False,
         require_host_authorization=False,
+        host_input_hooks=None,
     ):
         if type(require_agent_authorization) is not bool:
             raise ValueError("Explicit agent authorization mode required")
@@ -112,6 +115,12 @@ class Worker:
         self.drag_packets = asyncio.Lock()
         self.control = BrowserControl()
         self.handoff = None
+        self.replays = WorkerReplayOperations(self)
+        self.host_input = (
+            WorkerHostInput(self, host_input_hooks)
+            if host_input_hooks is not None
+            else None
+        )
         self.journal = self.root / "control.json"
         if self.journal.exists():
             saved = json.loads(self.journal.read_text())
@@ -281,7 +290,11 @@ class Worker:
         self.lifecycle_changes += 1
         try:
             async with self.lifecycle:
-                yield
+                await self.replays.drain()
+                async with (
+                    self.host_input.transition() if self.host_input else nullcontext()
+                ):
+                    yield
         finally:
             self.lifecycle_changes -= 1
 
@@ -695,6 +708,11 @@ class Worker:
         )
 
     async def start(self, action, actor, *, before_effect=None):
+        if actor != "ai":
+            self.require_host_assertion(before_effect)
+        elif self.require_agent_authorization and before_effect is None:
+            raise ControlError("browser_authorization_required")
+        await check_effect_authorization(before_effect)
         requested_epochs = (
             self.epochs(action)
             if actor != "ai" and ("controlEpoch" in action or "targetEpoch" in action)
@@ -959,6 +977,11 @@ class Worker:
             self.display = None
 
     async def lifecycle_action(self, actor, action, *, before_effect=None):
+        if actor != "ai":
+            self.require_host_assertion(before_effect)
+        elif self.require_agent_authorization and before_effect is None:
+            raise ControlError("browser_authorization_required")
+        await check_effect_authorization(before_effect)
         if self.personal_reference is not None:
             raise ControlError("browser_existing_extension_requires_disconnect")
         kind = action.get("kind")
@@ -1035,6 +1058,15 @@ class Worker:
         return reply
 
     async def give_back(self, controller, action, *, before_effect=None):
+        self.require_host_assertion(before_effect)
+        await check_effect_authorization(before_effect)
+        await self.replays.drain()
+        async with self.host_input.transition() if self.host_input else nullcontext():
+            return await self._give_back(
+                controller, action, before_effect=before_effect
+            )
+
+    async def _give_back(self, controller, action, *, before_effect=None):
         epoch, target_epoch = self.epochs(action)
         note = action.get("note")
         if note is not None and (not isinstance(note, str) or len(note) > 2000):
@@ -1128,6 +1160,52 @@ class Worker:
     async def invoke(
         self, controller, action, *, before_effect=None, recording_hooks=None
     ):
+        # Context-changing operations drain BEFORE their existing control lock.
+        # Never nest cleanup_input in control.run, or detach its original page
+        # while a held-input journal is still awaiting release.
+        self.require_host_assertion(before_effect)
+        await check_effect_authorization(before_effect)
+        action = copy.deepcopy(action)
+        kind = action.get("kind")
+        if kind in {
+            "take",
+            "return",
+            "attach",
+            "detach",
+            "start",
+            "stop",
+            "restart",
+            "connect-existing-extension",
+            "disconnect-existing-extension",
+            "navigate",
+            "reload",
+            "back",
+            "forward",
+            "new-tab",
+            "select-tab",
+            "close-tab",
+        }:
+            await self.replays.drain()
+        elif self.replays.active() and kind not in {"state", "frame", "record-status"}:
+            raise ControlError("browser_replay_in_progress")
+        context = (
+            self.host_input.transition()
+            if self.host_input
+            and action.get("kind")
+            not in {"host-input", "state", "frame", "record-status"}
+            else nullcontext()
+        )
+        async with context:
+            return await self._invoke(
+                controller,
+                action,
+                before_effect=before_effect,
+                recording_hooks=recording_hooks,
+            )
+
+    async def _invoke(
+        self, controller, action, *, before_effect=None, recording_hooks=None
+    ):
         self.require_host_assertion(before_effect)
         action = copy.deepcopy(action)
         await check_effect_authorization(before_effect)
@@ -1138,7 +1216,27 @@ class Worker:
         extra = {}
         if kind == "prepare-native-window":
             return await self.prepare_native_window(controller, action, **authorization)
-        if kind == "state":
+        if kind == "host-input":
+            if self.host_input is None:
+                raise ControlError("browser_input_journal_required")
+            if set(action) != {
+                "kind",
+                "viewerId",
+                "event",
+                "controlEpoch",
+                "targetEpoch",
+            }:
+                raise ControlError("invalid_browser_request")
+            epoch, target_epoch = self.epochs(action)
+            await self.host_input.perform(
+                controller,
+                action["viewerId"],
+                epoch,
+                target_epoch,
+                action["event"],
+                before_effect=before_effect,
+            )
+        elif kind == "state":
             pass
         elif kind == "inspect-existing-extension":
             if self.existing_extension is None:
@@ -1465,6 +1563,8 @@ class Worker:
         the public input/lifecycle barrier, not just before an HTTP forwarding
         wait. The callback supplies no browser ownership or native identity.
         """
+        if self.replays.active() and action.get("kind") != "state":
+            raise ControlError("browser_replay_in_progress")
         action = copy.deepcopy(action)
         if self.require_agent_authorization and before_effect is None:
             raise ControlError("browser_authorization_required")
@@ -1535,18 +1635,28 @@ class Worker:
     async def reap_viewers(self):
         while True:
             await asyncio.sleep(5)
-            if self.session:
-                for viewer, heartbeat in list(self.viewers.items()):
-                    if time.monotonic() - heartbeat > 20:
-                        self.viewers.pop(viewer, None)
-                        self.window_viewers.discard(viewer)
-                        await self.close_live_drag(viewer)
-                        await self.window_stream.detach(viewer)
-                        await self.window_view.detach(viewer)
-                        await self.session.detach(viewer)
+            await self.expire_viewers()
+
+    async def expire_viewers(self):
+        # Keep journals/attachments intact if an original release is unknown.
+        if any(time.monotonic() - beat > 20 for beat in self.viewers.values()):
+            async with self.changing_lifecycle():
+                await self._expire_viewers()
+
+    async def _expire_viewers(self):
+        if self.session:
+            for viewer, heartbeat in list(self.viewers.items()):
+                if time.monotonic() - heartbeat > 20:
+                    self.viewers.pop(viewer, None)
+                    self.window_viewers.discard(viewer)
+                    await self.close_live_drag(viewer)
+                    await self.window_stream.detach(viewer)
+                    await self.window_view.detach(viewer)
+                    await self.session.detach(viewer)
 
     async def close(self):
-        await self._stop_browser()
+        async with self.changing_lifecycle():
+            await self._stop_browser()
         self.profile_lease.close()
 
     async def receive_file(
@@ -1595,6 +1705,7 @@ def application(
     recording_sink=None,
     recording_reconcile=None,
     recording_event_sink=None,
+    replay_operations=None,
 ):
     """Use when embedding a Worker: supply trusted current AI and host assertions.
 
@@ -1623,9 +1734,26 @@ def application(
     It has the same current writer/source/read contract and returns None after
     the original write is confirmed. Unknown writes fail capture without a
     resend. Retain the original writer while eventWritePending is true.
+
+    Worker(host_input_hooks=HostInputHooks(...)) enables host-input on /invoke.
+    Its original server-owned journal and translator run inside the guarded
+    page operation. POST /input/cleanup is release-only for that same private
+    host credential, original binding/controller/viewer and journal custody.
+    It returns only released:true, never session, frame or other page data;
+    a withdrawn human read grant is not an authority to abandon held input.
+
+    replay_operations(request, original_session_or_none, binding, controller,
+    action) resolves HostCheckedReplay server-only ports to an EXISTING host
+    operation. It must never allocate/admit work for a lookup, write reports,
+    or implement another runner. The actual host operation owns its original
+    durable reservation, writer, current step/frame grants and stored reads.
+    POST /replay requires the same private host token and a fresh mandatory
+    host_authorization assertion, including stored-only reads without Ready.
     """
     if recording_event_sink is not None and not callable(recording_event_sink):
         raise ControlError("browser_recording_store_required")
+    if replay_operations is not None and not callable(replay_operations):
+        raise ControlError("browser_replay_provider_required")
     reaper_key = web.AppKey("viewer_reaper", asyncio.Task)
 
     @web.middleware
@@ -1838,12 +1966,91 @@ def application(
             )
         )
 
+    async def replay(request):
+        authorize(request, worker.host_token)
+        body = copy.deepcopy(await request.json())
+        if not isinstance(body, dict) or set(body) != {
+            "binding",
+            "controller",
+            "action",
+        }:
+            raise ControlError("invalid_browser_request")
+        worker.validate_binding(body["binding"])
+        action = worker.replays.action(body["action"])
+        controller = body["controller"]
+        if not isinstance(controller, str) or not controller.startswith("user-"):
+            raise ControlError("invalid_browser_controller")
+        if not callable(host_authorization) or not callable(replay_operations):
+            raise ControlError("browser_replay_provider_required")
+        try:
+            assertion = await host_authorization(
+                request,
+                copy.deepcopy(body["binding"]),
+                controller,
+                copy.deepcopy(action),
+            )
+        except PermissionError:
+            raise ControlError("browser_authorization_denied") from None
+        except Exception:
+            raise ControlError("browser_authorization_unavailable") from None
+        if not callable(assertion):
+            raise ControlError("invalid_browser_authorization")
+
+        async def resolve(session, binding, actor, original_action):
+            return await replay_operations(
+                request, session, binding, actor, original_action
+            )
+
+        return web.json_response(
+            await worker.replays.invoke(
+                body["binding"], controller, action, resolve=resolve, current=assertion
+            )
+        )
+
+    async def cleanup_input(request):
+        authorize(request, worker.host_token)
+        body = copy.deepcopy(await request.json())
+        if not isinstance(body, dict) or set(body) != {
+            "binding",
+            "controller",
+            "viewerId",
+        }:
+            raise ControlError("invalid_browser_request")
+        worker.validate_binding(body["binding"])
+        if worker.host_input is None:
+            raise ControlError("browser_input_journal_required")
+        await worker.host_input.cleanup_bound(
+            body["binding"], body["controller"], body["viewerId"]
+        )
+        return web.json_response({"released": True})
+
     async def binding(request):
         authorize(request, worker.host_token)
         return web.json_response(
             {
                 "binding": worker.binding,
                 "browserRunning": worker.session is not None,
+                # Protocol/configuration facts, never current grants or Ready.
+                # Release-only cleanup keeps its original journal custody even
+                # when human read/input authorization is no longer installed.
+                "hostProtocols": {
+                    "version": 1,
+                    "hostAuthorization": callable(host_authorization),
+                    "inputJournal": worker.host_input is not None
+                    and callable(host_authorization),
+                    "inputCleanup": worker.host_input is not None,
+                    "checkedReplay": callable(replay_operations)
+                    and callable(host_authorization),
+                    "recordingCapture": all(
+                        callable(port)
+                        for port in (
+                            host_authorization,
+                            recording_sink,
+                            recording_reconcile,
+                            recording_event_sink,
+                        )
+                    ),
+                },
                 "nativeWindowHelper": helper_configuration()
                 if worker.display_mode == "native"
                 else None,
@@ -2080,14 +2287,18 @@ def application(
     async def stop(app):
         app[reaper_key].cancel()
         await asyncio.gather(app[reaper_key], return_exceptions=True)
-        await worker.close()
-        await worker.http.close()
+        try:
+            await worker.close()
+        finally:
+            await worker.http.close()
 
     app = web.Application(middlewares=[errors], client_max_size=16 * 1024 * 1024)
     app.add_routes(
         [
             web.get("/binding", binding),
             web.post("/invoke", invoke),
+            web.post("/input/cleanup", cleanup_input),
+            web.post("/replay", replay),
             web.post("/agent", agent),
             web.post("/mcp", mcp),
             web.post("/files/receive", receive_file),
