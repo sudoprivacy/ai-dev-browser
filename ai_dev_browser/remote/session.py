@@ -140,22 +140,25 @@ class BrowserSession:
             return await endpoint.open()
         return await self.http.ws_connect(endpoint, max_msg_size=MAX_SIZE)
 
-    async def _connect_page(self):
+    async def _open_page(self, target):
+        tab = next(
+            (tab for tab in self.browser.tabs if str(tab._target.target_id) == target),
+            None,
+        )
+        if tab is None:
+            raise ControlError("browser_target_closed")
+
+        def on_event(method, params):
+            if target == self.target_id:
+                self._event(method, params)
+
+        return CDP(await self._open_channel(tab._connection), on_event)
+
+    async def _connect_page(self, *, prepared=None):
         if not self.target_id:
             raise ControlError("browser_target_required")
         if self._page is None:
-            tab = next(
-                (
-                    tab
-                    for tab in self.browser.tabs
-                    if str(tab._target.target_id) == self.target_id
-                ),
-                None,
-            )
-            if tab is None:
-                raise ControlError("browser_target_closed")
-            ws = await self._open_channel(tab._connection)
-            self._page = CDP(ws, self._event)
+            self._page = prepared or await self._open_page(self.target_id)
             await self._page.call("Page.enable")
             if self._options.timezone:
                 await self._page.call(
@@ -676,29 +679,38 @@ class BrowserSession:
                 self.control._authorize(actor, epoch, target_epoch, False)
                 if kind == "new-tab":
                     created = await browser.call(
-                        "Target.createTarget", {"url": "about:blank"}
+                        "Target.createTarget",
+                        {"url": "about:blank", "background": True},
                     )
                     await self.browser.update_targets()
-                    await self._select(created["targetId"])
-                    selected_epoch = self.control.target_epoch
-                    page = await self._connect_page()
-                    await check_effect_authorization(before_effect)
-                    self.control._authorize(actor, epoch, selected_epoch, False)
-                    await page.call("Page.bringToFront")
+                    target = created["targetId"]
                 else:
                     target = action["targetId"]
                     if target not in {tab["id"] for tab in tabs}:
                         raise ControlError("browser_target_closed")
-                    if kind == "select-tab":
-                        await self._select(target)
-                        selected_epoch = self.control.target_epoch
-                        page = await self._connect_page()
-                        await check_effect_authorization(before_effect)
-                        self.control._authorize(actor, epoch, selected_epoch, False)
-                        await page.call("Page.bringToFront")
-                    else:
+                    if kind == "close-tab":
                         await browser.call("Target.closeTarget", {"targetId": target})
                         await self._refresh(closing=target)
+                        return
+                # Attachment can block long enough for a human to take control.
+                # Keep the original selection and its event stream until Chrome
+                # acknowledges focus. Never refocus or reissue on a lost reply.
+                switching = target != self.target_id
+                page = (
+                    await self._open_page(target)
+                    if switching
+                    else await self._connect_page()
+                )
+                try:
+                    await check_effect_authorization(before_effect)
+                    self.control._authorize(actor, epoch, target_epoch, False)
+                    await page.call("Page.bringToFront")
+                    if switching:
+                        await self._select(target)
+                        await self._connect_page(prepared=page)
+                finally:
+                    if page is not self._page:
+                        await page.close()
                 return
             page = await self._connect_page()
             await self._configure_downloads(

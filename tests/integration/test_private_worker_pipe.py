@@ -98,3 +98,66 @@ async def test_private_worker_rejects_alternate_debugging_and_extension(tmp_path
 
 async def test_private_worker_child_frame_control(tmp_path, frame_site):
     await exercise_worker_frames(tmp_path, frame_site, "cdp", PrivateWorker)
+
+
+@pytest.mark.parametrize("kind", ["select-tab", "new-tab"])
+async def test_revoked_focus_keeps_the_original_tab_for_takeover(
+    tmp_path, kind, monkeypatch
+):
+    worker = PrivateWorker(tmp_path, "host", "agent")
+    try:
+        worker.bind({"orgId": "org", "userId": "owner", "sessionId": "focus"})
+        await worker.start({"isHeadless": True, "transport": "cdp"}, "ai")
+        session = worker.session
+        original = session.target_id
+        page = await session._connect_page()
+        await page.call("Page.bringToFront")
+        browser = await session._connect_browser()
+        action = {"kind": kind}
+        if kind == "select-tab":
+            created = await browser.call(
+                "Target.createTarget", {"url": "about:blank", "background": True}
+            )
+            action["targetId"] = created["targetId"]
+        assert await page.js("document.visibilityState") == "visible"
+        control = session.control
+        version = control.epoch, control.target_epoch
+        open_channel = session._open_channel
+        revoked = False
+
+        async def revoke_during_attach(connection):
+            nonlocal revoked
+            channel = await open_channel(connection)
+            revoked = True
+            return channel
+
+        async def check():
+            if revoked:
+                raise PermissionError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(session, "_open_channel", revoke_during_attach)
+            with pytest.raises(ControlError, match="browser_authorization_denied"):
+                await session.action("ai", *version, action, before_effect=check)
+        assert revoked
+        assert session.target_id == original
+        assert session._page is page
+        assert await page.js("document.visibilityState") == "visible"
+        # Creating a background tab is already committed. No retry or close.
+        await session.take("human", *version)
+        state = await session.state()
+        assert state["activeTargetId"] == original
+        (other,) = (t["id"] for t in state["tabs"] if t["id"] != original)
+        await session.action(
+            "human",
+            control.epoch,
+            control.target_epoch,
+            {"kind": "select-tab", "targetId": other},
+        )
+        assert session.target_id == other
+        assert (
+            await (await session._connect_page()).js("document.visibilityState")
+            == "visible"
+        )
+    finally:
+        await worker.close()
