@@ -83,7 +83,9 @@ def _reserve_private_display(root=Path("/tmp")):
             endpoint = sockets / f"X{number}"
             if (
                 owner.st_uid == os.geteuid()
-                and stat.S_IMODE(owner.st_mode) == 0o700
+                # An fsGroup volume propagates setgid to child directories.
+                # It controls group inheritance without granting group access.
+                and stat.S_IMODE(owner.st_mode) in (0o700, 0o2700)
                 and not os.path.lexists(root / f".X{number}-lock")
                 and (
                     not os.path.lexists(endpoint)
