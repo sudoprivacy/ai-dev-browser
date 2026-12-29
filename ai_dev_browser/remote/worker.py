@@ -710,12 +710,22 @@ class Worker:
             and self.personal_reference is None
         )
 
-    async def start(self, action, actor, *, before_effect=None):
+    async def _authorize_lifecycle_cleanup(self, actor, before_effect):
         if actor != "ai":
             self.require_host_assertion(before_effect)
         elif self.require_agent_authorization and before_effect is None:
             raise ControlError("browser_authorization_required")
-        await check_effect_authorization(before_effect)
+        # Preserve ordinary AI assertions at their original lifecycle barrier.
+        # A replay/input retirement is itself an effect, so authorize it first.
+        if (
+            actor != "ai"
+            or self.replays.active()
+            or (self.host_input is not None and self.host_input.leases)
+        ):
+            await check_effect_authorization(before_effect)
+
+    async def start(self, action, actor, *, before_effect=None):
+        await self._authorize_lifecycle_cleanup(actor, before_effect)
         requested_epochs = (
             self.epochs(action)
             if actor != "ai" and ("controlEpoch" in action or "targetEpoch" in action)
@@ -980,11 +990,7 @@ class Worker:
             self.display = None
 
     async def lifecycle_action(self, actor, action, *, before_effect=None):
-        if actor != "ai":
-            self.require_host_assertion(before_effect)
-        elif self.require_agent_authorization and before_effect is None:
-            raise ControlError("browser_authorization_required")
-        await check_effect_authorization(before_effect)
+        await self._authorize_lifecycle_cleanup(actor, before_effect)
         if self.personal_reference is not None:
             raise ControlError("browser_existing_extension_requires_disconnect")
         kind = action.get("kind")
