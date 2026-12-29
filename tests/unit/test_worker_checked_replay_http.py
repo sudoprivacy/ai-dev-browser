@@ -521,3 +521,55 @@ async def test_cancelled_cleanup_caller_still_joins_original_work_and_preserves_
             f.op.saved["status"] == "cancelled" and f.op.saved["possibleEffect"] is True
         )
         assert len(f.effects) == 1
+
+
+@pytest.mark.parametrize("kind", ["attach", "detach", "expire"])
+async def test_viewer_lifecycle_keeps_original_checked_replay_running(tmp_path, kind):
+    f = await replay_fixture(tmp_path)
+    f.state["hold_effect"] = True
+    viewer = "independent-window" if kind == "attach" else "original-viewer"
+    owned = CONTROLLER + ":" + viewer
+    session = f.worker.session
+    snapshot = f.worker.control.snapshot()
+
+    async def update_viewer(http, origin):
+        if kind == "expire":
+            f.worker.viewers[owned] -= 21
+            await f.worker.expire_viewers()
+            return None
+        async with http.post(
+            origin + "/invoke", json=request({"kind": kind, "viewerId": viewer})
+        ) as response:
+            return response.status, await response.json()
+
+    async with running(f) as (http, origin):
+        replay = asyncio.create_task(post(http, origin, action(f)))
+        await asyncio.wait_for(f.effect_entered.wait(), timeout=5)
+        run = next(iter(f.worker.replays.runs.values()))
+        updating = asyncio.create_task(update_viewer(http, origin))
+
+        async def observe_viewer_boundary():
+            while (owned in f.worker.viewers) != (kind == "attach") and not (
+                run.stop_requested or updating.done()
+            ):
+                await asyncio.sleep(0)
+
+        try:
+            await asyncio.wait_for(observe_viewer_boundary(), timeout=5)
+            interrupted = run.stop_requested
+            attachment_changed = (owned in session._viewers) == (kind == "attach")
+        finally:
+            f.effect_release.set()
+            result, viewer_result = await asyncio.gather(
+                replay, updating, return_exceptions=True
+            )
+
+        assert not interrupted, "a viewer action cancelled the original replay"
+        assert attachment_changed
+        if kind != "expire":
+            assert viewer_result[0] == 200, viewer_result
+        assert result["operationId"] == OPERATION and result["status"] == "passed"
+        assert result["storageStatus"] == "saved"
+        assert f.worker.session is session and f.worker.control.snapshot() == snapshot
+        assert f.op.submissions == 1 and len(f.effects) == 1
+        assert await post(http, origin, action(f, "replay-report")) == result

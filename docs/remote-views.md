@@ -1120,6 +1120,20 @@ status lookup grants access. A repeated run refuses
 `browser_replay_already_submitted`, including after a lost response. Read the
 original report rather than submitting its effects again.
 
+Attaching, detaching or expiring a viewer preserves an active original replay.
+Input journal cleanup and current authorization still run on their existing
+paths. Explicit `connect-existing-extension` and
+`disconnect-existing-extension` refuse `browser_replay_in_progress` (HTTP 409)
+while the original operation is running or its provider is still resolving.
+The check runs both at dispatch and before entering the lifecycle barrier;
+refusal preserves the session, both epochs and original operation ID.
+
+Wait for that operation and read its original report, or deliberately request
+`replay-cancel` under current authority before switching personal Chrome.
+Do not automatically resubmit the replay, invent another operation ID or use
+browser restart as recovery. Explicit cancellation and ordinary browser
+Stop/shutdown retain their original join-and-cleanup contract.
+
 A stored-only reader returns `HostCheckedReplay(None, None, status, report)`.
 It can read the original report after browser closure under the same current
 read authority, without launching a session. Missing server ports refuse

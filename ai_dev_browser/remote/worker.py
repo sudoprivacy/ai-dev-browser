@@ -286,11 +286,14 @@ class Worker:
                 self.save()
 
     @asynccontextmanager
-    async def changing_lifecycle(self):
+    async def changing_lifecycle(self, *, require_idle_replay=False):
+        if require_idle_replay and self.replays.active():
+            raise ControlError("browser_replay_in_progress")
         self.lifecycle_changes += 1
         try:
             async with self.lifecycle:
-                await self.replays.drain()
+                if not require_idle_replay:
+                    await self.replays.drain()
                 async with (
                     self.host_input.transition() if self.host_input else nullcontext()
                 ):
@@ -1170,13 +1173,9 @@ class Worker:
         if kind in {
             "take",
             "return",
-            "attach",
-            "detach",
             "start",
             "stop",
             "restart",
-            "connect-existing-extension",
-            "disconnect-existing-extension",
             "navigate",
             "reload",
             "back",
@@ -1186,7 +1185,13 @@ class Worker:
             "close-tab",
         }:
             await self.replays.drain()
-        elif self.replays.active() and kind not in {"state", "frame", "record-status"}:
+        elif self.replays.active() and kind not in {
+            "state",
+            "frame",
+            "record-status",
+            "attach",
+            "detach",
+        }:
             raise ControlError("browser_replay_in_progress")
         context = (
             self.host_input.transition()
@@ -1259,7 +1264,7 @@ class Worker:
                 if "controlEpoch" in action or "targetEpoch" in action
                 else None
             )
-            async with self.changing_lifecycle():
+            async with self.changing_lifecycle(require_idle_replay=True):
                 # A current action can become stale while waiting for an earlier
                 # lifecycle command. Compare before taking control or touching Chrome.
                 if requested_epochs is not None and requested_epochs != (
@@ -1299,7 +1304,7 @@ class Worker:
             if self.existing_extension is None or self.personal_reference is None:
                 raise ControlError("browser_existing_extension_not_supported")
             epoch, target_epoch = self.epochs(action)
-            async with self.changing_lifecycle():
+            async with self.changing_lifecycle(require_idle_replay=True):
                 if (
                     epoch != self.control.epoch
                     or target_epoch != self.control.target_epoch
@@ -1640,8 +1645,12 @@ class Worker:
     async def expire_viewers(self):
         # Keep journals/attachments intact if an original release is unknown.
         if any(time.monotonic() - beat > 20 for beat in self.viewers.values()):
-            async with self.changing_lifecycle():
-                await self._expire_viewers()
+            # Expiring a view retains the replay's browser and operation.
+            async with self.lifecycle:
+                async with (
+                    self.host_input.transition() if self.host_input else nullcontext()
+                ):
+                    await self._expire_viewers()
 
     async def _expire_viewers(self):
         if self.session:

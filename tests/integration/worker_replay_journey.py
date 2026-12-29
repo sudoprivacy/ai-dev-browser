@@ -1,6 +1,8 @@
 """Actual Chrome/Worker replay; original admission, current grants and writer are fixtures."""
 
 import asyncio
+import base64
+import copy
 import json
 import os
 
@@ -106,8 +108,48 @@ class WorkerReplayJourney:
             assert response.status == status, value
             return value
 
+    async def switch(self, http, origin, kind, *, status=200, **fields):
+        action = {
+            "kind": kind,
+            "controlEpoch": self.worker.control.epoch,
+            "targetEpoch": self.worker.control.target_epoch,
+            **fields,
+        }
+        async with http.post(
+            origin + "/invoke",
+            json={
+                "binding": self.binding,
+                "controller": self.controller,
+                "action": action,
+            },
+        ) as response:
+            value = await response.json()
+            self.switches.append(
+                {"kind": kind, "status": response.status, "error": value.get("error")}
+            )
+            assert response.status == status, value
+            if status == 409:
+                assert value == {"error": "browser_replay_in_progress"}
+            return value
+
     async def exercise(self, http, origin):
         self.session = self.worker.session
+        self.switches = []
+        await self.switch(http, origin, "attach", viewerId="replay-original-view")
+        self.switches = []
+        snapshot = self.worker.control.snapshot()
+        browser = self.worker.browser
+        personal = copy.deepcopy(self.worker.personal_reference)
+        dispatched = {kind: asyncio.Event() for kind in ("attach", "detach")}
+        original_invoke = self.worker._invoke
+
+        async def observe_invoke(controller, action, **kwargs):
+            if action.get("viewerId") in {"replay-second-view", "replay-original-view"}:
+                if action["kind"] in dispatched:
+                    dispatched[action["kind"]].set()
+            return await original_invoke(controller, action, **kwargs)
+
+        self.worker._invoke = observe_invoke
         page = await self.session._connect_page()
         await page.js(
             "window.workerReplayEvents=[];document.querySelector('#query')"
@@ -147,19 +189,82 @@ class WorkerReplayJourney:
             authorize_step=self.authorize_step,
         )
         replay = asyncio.create_task(self.post(http, origin))
+        view_requests = []
         try:
             await asyncio.wait_for(self.accepted.wait(), 5)
             assert self.worker.replays.active() and self.submissions == 1
             assert not self.report_path.exists()
+            for kind, viewer in (
+                ("attach", "replay-second-view"),
+                ("detach", "replay-original-view"),
+            ):
+                view_requests.append(
+                    asyncio.create_task(
+                        self.switch(http, origin, kind, viewerId=viewer)
+                    )
+                )
+                await asyncio.wait_for(dispatched[kind].wait(), 3)
+                run = next(iter(self.worker.replays.runs.values()))
+                assert not run.stop_requested, (
+                    "viewer cancelled accepted original replay"
+                )
+            for kind in ("connect-existing-extension", "disconnect-existing-extension"):
+                await asyncio.wait_for(
+                    self.switch(
+                        http,
+                        origin,
+                        kind,
+                        status=409,
+                        **(personal or {"sessionId": "unused", "profileId": "unused"}),
+                    ),
+                    3,
+                )
+                assert self.worker.replays.active() and not run.stop_requested
+                assert (
+                    self.worker.session is self.session
+                    and self.worker.browser is browser
+                )
+                assert self.worker.control.snapshot() == snapshot
+                assert self.worker.personal_reference == personal
+                assert self.submissions == 1 and self.writes == 0
         finally:
+            (self.directory / "worker-replay-live-switch-attempt.json").write_text(
+                json.dumps(
+                    {
+                        "operationId": self.operation_id,
+                        "switches": self.switches,
+                        "runner": self.runner.status(),
+                        "submissions": self.submissions,
+                        "actualReportWrites": self.writes,
+                        "acceptedNativeInputEvents": getattr(self, "effect_events", []),
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
             self.release.set()
-        self.result = await asyncio.wait_for(replay, 10)
+            results = await asyncio.wait_for(
+                asyncio.gather(replay, *view_requests, return_exceptions=True), 10
+            )
+            self.worker._invoke = original_invoke
+        assert not any(isinstance(value, BaseException) for value in results), results
+        self.result = results[0]
         assert self.result["operationId"] == self.operation_id
         assert (
             self.result["status"] == "passed"
             and self.result["storageStatus"] == "saved"
         )
         assert self.submissions == self.writes == 1
+        assert self.worker.control.snapshot() == snapshot
+        assert self.worker.session is self.session and self.worker.browser is browser
+        assert self.worker.personal_reference == personal
+        assert self.controller + ":replay-second-view" in self.session._viewers
+        assert self.controller + ":replay-original-view" not in self.session._viewers
+        screenshot = await page.call("Page.captureScreenshot", {"format": "png"})
+        (self.directory / "original-replay-after-view-switch.png").write_bytes(
+            base64.b64decode(screenshot["data"])
+        )
         duplicate = await self.post(http, origin, status=409)
         assert duplicate == {"error": "browser_replay_already_submitted"}
         assert await self.post(http, origin, "replay-report") == self.result
@@ -175,6 +280,8 @@ class WorkerReplayJourney:
             "storedReadAfterStop": False,
             "actualChromeWorkerTcpAndOriginalCheckedReplay": True,
             "hostAdmissionGrantAndReportStoreAreFixtures": True,
+            "viewSwitches": self.switches,
+            "viewAndPersonalSwitchesKeepOriginalSessionEpochsAndReplay": True,
         }
 
     async def after_stop(self, http, origin):
