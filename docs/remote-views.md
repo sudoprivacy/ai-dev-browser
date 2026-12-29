@@ -190,6 +190,24 @@ During that transition it reports `pausing`, retains the human control lease,
 and disables page/window input until the operation finishes. Status never
 queries a retiring browser driver or reconnects it automatically.
 
+For an explicit host start, require returned
+`session.capabilities.managedStartWithEpochs` to be exactly `true`, then send
+`start` with both original `controlEpoch` and `targetEpoch`, an explicit
+`isHeadless`, and the host-selected transport. The capability and admission
+share one idle-allocation predicate: no live session/browser, pending launch or
+personal reference, no unconfirmed/error transition and no other human owner.
+The original lifecycle lock fences the supplied pair before taking control or
+starting Chrome. A stale pair refuses `stale_browser_operation`; a partial or
+malformed pair refuses `invalid_browser_epoch`; a current but non-idle allocation
+refuses `browser_managed_start_unavailable`. Observe the original allocation
+and complete its original stop/disconnect or uncertainty recovery before a new
+explicit start intent. Do not mint versions, repeat a possibly sent launch or
+substitute another profile. Host calls omitting both fields and AI callers keep
+their existing behavior. Versions and capability metadata confer no authority;
+the original current host assertion and agent execution barrier still apply.
+Host actions use `/invoke`. Raw CDP `command` belongs to `/agent` after the
+normal explicit human return; take control again before later human actions.
+
 The operation lock covers complete atomic input sequences, including releasing
 pressed input. A host with unrestricted agent shell access must also pause and
 drain those agents; the Python operation gate alone cannot stop a shell from

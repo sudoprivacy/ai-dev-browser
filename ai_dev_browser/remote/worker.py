@@ -354,6 +354,8 @@ class Worker:
             if self.browser
             else "extension",
             "capabilities": {
+                "managedStartWithEpochs": not is_transitioning
+                and self._can_start_managed(controller),
                 "authorizedPageLaunch": (
                     self.personal_reference is None
                     and (
@@ -680,8 +682,30 @@ class Worker:
             if self.live_drag is context:
                 self.live_drag = None
 
+    def _can_start_managed(self, controller):
+        return bool(
+            controller
+            and controller != "ai"
+            and self.control.state in {"ai", "human"}
+            and self.control.controller in (None, controller)
+            and self.session is None
+            and self.browser is None
+            and self.pending_launch is None
+            and self.personal_reference is None
+        )
+
     async def start(self, action, actor, *, before_effect=None):
+        requested_epochs = (
+            self.epochs(action)
+            if actor != "ai" and ("controlEpoch" in action or "targetEpoch" in action)
+            else None
+        )
         async with self.changing_lifecycle():
+            if requested_epochs is not None:
+                if requested_epochs != (self.control.epoch, self.control.target_epoch):
+                    raise ControlError("stale_browser_operation")
+                if not self._can_start_managed(actor):
+                    raise ControlError("browser_managed_start_unavailable")
             if not isinstance(action.get("isHeadless"), bool) or action.get(
                 "transport", "extension"
             ) not in {"cdp", "extension"}:
