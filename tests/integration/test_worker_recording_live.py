@@ -22,6 +22,7 @@ from tests.integration.personal_recording_disconnect import (
     require_checkpointed_input,
     require_recording_disconnect_refused,
 )
+from tests.integration.worker_recording_diagnostics import transport_diagnostics
 
 
 async def serve(app):
@@ -153,15 +154,17 @@ async def worker_recording_journey(tmp_path, monkeypatch, *, extension=False):
             await asyncio.to_thread(append)
             events.append(event)
 
-        sdk_runner, origin = await serve(
-            application(
-                worker,
-                host_authorization=authority,
-                recording_sink=sink,
-                recording_reconcile=reconcile,
-                recording_event_sink=checkpoint,
-            )
+        sdk_app = application(
+            worker,
+            host_authorization=authority,
+            recording_sink=sink,
+            recording_reconcile=reconcile,
+            recording_event_sink=checkpoint,
         )
+        sdk_app.middlewares.append(
+            transport_diagnostics(worker, tmp_path / "worker-transport-failure.json")
+        )
+        sdk_runner, origin = await serve(sdk_app)
         async with aiohttp.ClientSession(
             headers={"Authorization": "Bearer host-fixture"},
             timeout=aiohttp.ClientTimeout(total=30),
