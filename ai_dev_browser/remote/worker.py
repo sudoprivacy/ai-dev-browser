@@ -375,6 +375,7 @@ class Worker:
                 "lifecycle": self.personal_reference is None,
                 "fileTransfer": self.personal_reference is None,
                 "existingExtension": self.existing_extension is not None,
+                "existingExtensionEpochCheck": self.existing_extension is not None,
                 "pageView": bool(self.session and not is_transitioning),
                 "windowView": bool(
                     self.session and self.display and not is_transitioning
@@ -1131,7 +1132,19 @@ class Worker:
                 for value in expected.values()
             ):
                 raise ControlError("invalid_browser_request")
+            requested_epochs = (
+                self.epochs(action)
+                if "controlEpoch" in action or "targetEpoch" in action
+                else None
+            )
             async with self.changing_lifecycle():
+                # A current action can become stale while waiting for an earlier
+                # lifecycle command. Compare before taking control or touching Chrome.
+                if requested_epochs is not None and requested_epochs != (
+                    self.control.epoch,
+                    self.control.target_epoch,
+                ):
+                    raise ControlError("stale_browser_operation")
                 if self.session or self.browser or self.pending_launch:
                     raise ControlError("browser_restart_required")
                 if self.personal_reference is not None and any(
@@ -1143,7 +1156,10 @@ class Worker:
                 self.control.epoch += 1
                 self.control.target_epoch += 1
                 self.save(state="pausing")
+                attach_scope = self.control.snapshot()
                 await check_effect_authorization(before_effect)
+                if self.control.snapshot() != attach_scope:
+                    raise ControlError("stale_browser_operation")
                 client, reference = await self.existing_extension.connect(expected)
                 self.personal_reference = reference
                 self.browser = {
