@@ -150,3 +150,173 @@ async def test_status_preserves_the_human_lease_during_browser_close(
             assert stopped["error"] == "browser_restart_requires_observation"
             assert stopped["isHumanControlHeld"]
     assert stop_calls == ["retiring-browser"]
+
+
+@pytest.mark.parametrize(
+    "wire,expected",
+    [
+        ({"controlEpoch": 3, "targetEpoch": 7}, "stale_browser_operation"),
+        ({"controlEpoch": 4, "targetEpoch": 6}, "stale_browser_operation"),
+        ({"controlEpoch": 4}, "invalid_browser_epoch"),
+        ({"controlEpoch": True, "targetEpoch": 7}, "invalid_browser_epoch"),
+        ({"controlEpoch": 4, "targetEpoch": 7}, "owned_attach_probe"),
+        ({}, "owned_attach_probe"),
+    ],
+)
+async def test_personal_connect_checks_original_epochs_before_touching_extension(
+    tmp_path, wire, expected
+):
+    worker = Worker(tmp_path, "host", "agent", require_host_authorization=True)
+    worker.control.epoch, worker.control.target_epoch = 4, 7
+    entered = []
+
+    async def current():
+        return None
+
+    async def connect(reference):
+        entered.append(reference)
+        raise ControlError("owned_attach_probe")
+
+    worker.existing_extension = SimpleNamespace(connect=connect, close=lambda: None)
+    action = {
+        "kind": "connect-existing-extension",
+        "sessionId": "extension-owned",
+        "profileId": "profile-owned",
+    }
+    before = worker.control.snapshot()
+    try:
+        with pytest.raises(ControlError, match=expected):
+            await worker.invoke(
+                "user-controller", {**action, **wire}, before_effect=current
+            )
+        if expected == "owned_attach_probe":
+            assert entered == [
+                {"sessionId": "extension-owned", "profileId": "profile-owned"}
+            ]
+        else:
+            assert not entered and worker.control.snapshot() == before
+    finally:
+        await worker.close()
+
+
+async def test_personal_connect_refuses_drift_at_authorization_before_extension_io(
+    tmp_path,
+):
+    worker = Worker(tmp_path, "host", "agent", require_host_authorization=True)
+    worker.control.epoch, worker.control.target_epoch = 4, 7
+    entered = []
+
+    async def current():
+        if worker.control.target_epoch == 8:
+            worker.control.change_target()
+
+    async def connect(reference):
+        entered.append(reference)
+        raise ControlError("owned_attach_probe")
+
+    worker.existing_extension = SimpleNamespace(connect=connect, close=lambda: None)
+    try:
+        with pytest.raises(ControlError, match="stale_browser_operation"):
+            await worker.invoke(
+                "user-controller",
+                {
+                    "kind": "connect-existing-extension",
+                    "sessionId": "extension-owned",
+                    "profileId": "profile-owned",
+                    "controlEpoch": 4,
+                    "targetEpoch": 7,
+                },
+                before_effect=current,
+            )
+        assert not entered and worker.control.target_epoch == 9
+    finally:
+        await worker.close()
+
+
+async def test_personal_connect_rechecks_epochs_after_lifecycle_lock_wait(tmp_path):
+    worker = Worker(tmp_path, "host", "agent", require_host_authorization=True)
+    worker.control.epoch, worker.control.target_epoch = 4, 7
+    authenticated = asyncio.Event()
+    entered = []
+
+    async def current():
+        authenticated.set()
+
+    async def connect(reference):
+        entered.append(reference)
+        raise ControlError("owned_attach_probe")
+
+    worker.existing_extension = SimpleNamespace(connect=connect, close=lambda: None)
+    action = {
+        "kind": "connect-existing-extension",
+        "sessionId": "extension-owned",
+        "profileId": "profile-owned",
+        "controlEpoch": 4,
+        "targetEpoch": 7,
+    }
+    try:
+        async with worker.lifecycle:
+            attaching = asyncio.create_task(
+                worker.invoke("user-controller", action, before_effect=current)
+            )
+            await authenticated.wait()
+            assert worker.lifecycle_changes == 1
+            worker.control.change_target()
+        with pytest.raises(ControlError, match="stale_browser_operation"):
+            await attaching
+        assert not entered
+    finally:
+        await worker.close()
+
+
+@pytest.mark.parametrize(
+    "wire",
+    [
+        {"targetEpoch": 7},
+        {"controlEpoch": None, "targetEpoch": 7},
+        {"controlEpoch": 4, "targetEpoch": True},
+        {"controlEpoch": 4, "targetEpoch": 7.0},
+        {"controlEpoch": "4", "targetEpoch": 7},
+        {"controlEpoch": -1, "targetEpoch": 7},
+    ],
+)
+async def test_personal_attach_requires_two_exact_nonnegative_integers(tmp_path, wire):
+    worker = Worker(tmp_path, "host", "agent", require_host_authorization=True)
+    worker.control.epoch, worker.control.target_epoch = 4, 7
+    attempts = []
+
+    async def current():
+        return None
+
+    async def connect(reference):
+        attempts.append(reference)
+        raise AssertionError("Malformed original epochs reached extension IO")
+
+    worker.existing_extension = SimpleNamespace(connect=connect, close=lambda: None)
+    original = worker.control.snapshot()
+    try:
+        with pytest.raises(ControlError, match="^invalid_browser_epoch$"):
+            await worker.invoke(
+                "user-controller",
+                {
+                    "kind": "connect-existing-extension",
+                    "sessionId": "extension-owned",
+                    "profileId": "profile-owned",
+                    **wire,
+                },
+                before_effect=current,
+            )
+        assert not attempts and worker.control.snapshot() == original
+    finally:
+        await worker.close()
+
+
+async def test_epoch_capability_requires_personal_attachment_configuration(tmp_path):
+    worker = Worker(tmp_path, "host", "agent")
+    worker.bind({"orgId": "org", "userId": "user", "sessionId": "conversation"})
+    try:
+        state = await worker.state("user-controller")
+        assert state["capabilities"]["existingExtension"] is False
+        assert state["capabilities"]["existingExtensionEpochCheck"] is False
+    finally:
+        await worker.close()

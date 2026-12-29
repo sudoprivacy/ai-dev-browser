@@ -215,9 +215,20 @@ an agent nor an untrusted request can enable it or supply a profile path.
 The authenticated host first invokes `inspect-existing-extension`. It returns
 the currently connected extension's opaque `sessionId` and `profileId`, plus
 normal installation guidance. Show this identity to the user and request
-explicit selection. Then invoke `connect-existing-extension` with those exact
-two fields after the application's agent execution barrier has acknowledged
-human control. A changed Chrome/profile is rejected without choosing another
+explicit selection. When the returned `session.capabilities.existingExtensionEpochCheck` is
+exactly `true`, invoke `connect-existing-extension` with those exact two fields
+and the original `controlEpoch` / `targetEpoch` from the same session state,
+after the application's agent execution barrier has acknowledged human control.
+Supplying either epoch requires both non-negative integer fields (booleans and
+strings are refused). Worker checks them again under its lifecycle lock before
+changing control or contacting the extension, and retains the new attach scope
+across the last current-authorization wait before extension connection. Stale
+pairs return `stale_browser_operation`; partial or malformed pairs return
+`invalid_browser_epoch`. Read current state and ask for explicit selection again
+before issuing a new intent; do not automatically replay a refused attach.
+Calls omitting both fields retain their existing behavior. Hosts requiring this
+fence must check the exact capability before offering personal attachment.
+A changed Chrome/profile is rejected without choosing another
 browser or launching a replacement. The ordinary extension continues to expose
 only its dedicated automation tab and descendants.
 
