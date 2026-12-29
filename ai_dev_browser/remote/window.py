@@ -2,17 +2,56 @@
 
 import asyncio
 import base64
+import errno
 import io
 import math
 import os
 import re
 import shutil
+import socket
+import stat
 from contextlib import suppress
 from pathlib import Path
 
 from PIL import ImageGrab
 
 from .page import drag_points
+
+
+def _drop_socket_link(fd):
+    # Xvfb removed the public name on a normal close (or rebound it on
+    # restart). Only the private reference to the old inode remains.
+    with suppress(OSError):
+        old = os.stat(".x11-link", dir_fd=fd, follow_symlinks=False)
+        if stat.S_ISSOCK(old.st_mode) and old.st_nlink == 1:
+            os.unlink(".x11-link", dir_fd=fd)
+
+
+def _record_private_socket(number, fd, root=Path("/tmp")):
+    """Keep a reference to the exact X server socket inside its locked directory."""
+    endpoint = root / ".X11-unix" / f"X{number}"
+    # Filesystems without socket links remain usable. After a crash the next
+    # reservation skips any socket whose ownership it cannot prove.
+    _drop_socket_link(fd)
+    with suppress(OSError):
+        if stat.S_ISSOCK(endpoint.lstat().st_mode):
+            os.link(endpoint, ".x11-link", dst_dir_fd=fd, follow_symlinks=False)
+
+
+def _stopped_private_socket(endpoint, fd):
+    # An orphan X server may still be alive after its parent lost the flock.
+    # Never unlink the public path. Xvfb binds it itself on the next launch.
+    try:
+        saved = os.stat(".x11-link", dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISSOCK(saved.st_mode) or saved.st_uid != os.geteuid():
+            return False
+        if not os.path.samestat(saved, endpoint.lstat()):
+            return False
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.setblocking(False)
+            return probe.connect_ex(os.fspath(endpoint)) == errno.ECONNREFUSED
+    except OSError:
+        return False
 
 
 def _reserve_private_display(root=Path("/tmp")):
@@ -24,6 +63,13 @@ def _reserve_private_display(root=Path("/tmp")):
     """
     import fcntl
 
+    # Xtrans treats EEXIST as fatal when two Xvfb processes create the
+    # socket directory concurrently on the first use of an empty volume.
+    sockets = root / ".X11-unix"
+    sockets.mkdir(mode=0o700, exist_ok=True)
+    directory = sockets.lstat()
+    if not stat.S_ISDIR(directory.st_mode) or directory.st_uid not in (0, os.geteuid()):
+        raise RuntimeError("Untrusted private X socket directory")
     for number in range(100, 356):
         path = root / f".adb-X{number}"
         try:
@@ -33,9 +79,16 @@ def _reserve_private_display(root=Path("/tmp")):
             continue
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if not (
-                os.path.lexists(root / f".X{number}-lock")
-                or os.path.lexists(root / ".X11-unix" / f"X{number}")
+            owner = os.fstat(fd)
+            endpoint = sockets / f"X{number}"
+            if (
+                owner.st_uid == os.geteuid()
+                and stat.S_IMODE(owner.st_mode) == 0o700
+                and not os.path.lexists(root / f".X{number}-lock")
+                and (
+                    not os.path.lexists(endpoint)
+                    or _stopped_private_socket(endpoint, fd)
+                )
             ):
                 return number, fd
         except BlockingIOError:
@@ -108,6 +161,8 @@ class XDisplay:
                 self.private and number != str(requested)
             ):
                 raise RuntimeError("Owned display did not start")
+            if self.private:
+                _record_private_socket(requested, self._display_fd)
             self.display = ":" + number
             self.manager = await asyncio.create_subprocess_exec(
                 "openbox",
@@ -168,6 +223,7 @@ class XDisplay:
                     process.kill()
                     await process.wait()
         if self._display_fd is not None:
+            _drop_socket_link(self._display_fd)
             os.close(self._display_fd)
             self._display_fd = None
         if self._manager_reader:

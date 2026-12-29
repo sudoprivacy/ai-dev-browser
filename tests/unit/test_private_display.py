@@ -37,3 +37,51 @@ print(number)
     reused, fd = _reserve_private_display(tmp_path)
     os.close(fd)
     assert reused == number
+
+
+def test_reuse_only_a_stopped_private_server(tmp_path):
+    import socket
+
+    from ai_dev_browser.remote.window import _record_private_socket
+
+    folder = tmp_path / ".X11-unix"
+    folder.mkdir()
+    endpoint = folder / "X100"
+
+    def reserve(expected):
+        number, fd = _reserve_private_display(tmp_path)
+        os.close(fd)
+        assert number == expected
+
+    with socket.socket(socket.AF_UNIX) as server:
+        number, owner = _reserve_private_display(tmp_path)
+        assert number == 100
+        server.bind(str(endpoint))
+        server.listen()
+        _record_private_socket(number, owner, tmp_path)
+        os.close(owner)  # the parent exited, Xvfb is still accepting connections
+        reserve(101)
+    reserve(100)
+    assert endpoint.is_socket()
+
+    # A replacement at the same path has no association with the old server.
+    endpoint.unlink()
+    with socket.socket(socket.AF_UNIX) as unrelated:
+        unrelated.bind(str(endpoint))
+    reserve(101)
+    assert endpoint.is_socket()
+
+
+def test_empty_private_display_volume_is_ready_before_xvfb(tmp_path):
+    number, fd = _reserve_private_display(tmp_path)
+    os.close(fd)
+    assert number == 100
+    directory = tmp_path / ".X11-unix"
+    assert directory.is_dir()
+    directory.rmdir()
+    another = tmp_path / "other"
+    another.mkdir()
+    directory.symlink_to(another)
+    with pytest.raises(RuntimeError, match="socket directory"):
+        _reserve_private_display(tmp_path)
+    assert not list(another.iterdir())

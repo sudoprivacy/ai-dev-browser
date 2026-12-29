@@ -293,3 +293,15 @@ async def test_private_displays_never_replace_another_workers_socket(parallel):
         assert b"second" in await root(right, "ADB_CHECK")
     finally:
         await asyncio.gather(*(d.close() for d in displays))
+
+
+async def test_private_display_reuses_its_number_after_server_crash():
+    display = XDisplay(private=True)
+    try:
+        original = await display.start()
+        display.server.kill()
+        await display.server.wait()
+        await display.close()
+        assert await display.start() == original
+    finally:
+        await display.close()
