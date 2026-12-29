@@ -91,6 +91,9 @@ async def test_existing_profile_worker_handoff_and_disconnect(
                     str(port),
                     "--existing-extension-root",
                     str(lease_root),
+                    # Match the existing Linux Chrome fixtures: hosted/container
+                    # runners do not provide the browser's user-namespace sandbox.
+                    *(["--chrome-arg=--no-sandbox"] if sys.platform == "linux" else []),
                     env=env,
                     stdout=log,
                     stderr=log,
