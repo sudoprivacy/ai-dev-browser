@@ -1086,6 +1086,66 @@ Defaults still produce a draft. The first Stop fixes the original payload;
 later Stop/reconciliation cannot regenerate it or issue a second persistence
 write with different options.
 
+## Host-owned Worker input and replay
+
+Use the Worker carriers when a trusted host already owns its input journal or
+an admitted checked-replay operation. They call the existing session primitives;
+the SDK allocates no grant, operation, report store or replacement browser.
+
+`Worker(host_input_hooks=HostInputHooks(...))` installs the host's original
+`dispatch`, `release`, synchronous `held` and `owned` journal callbacks. The
+`host-input` action on `/invoke` carries the original viewer, event and exact
+control/target epochs through `BrowserSession.page_operation`. The host's
+translator and journal remain responsible for original commands and durability.
+
+`POST /input/cleanup` takes the original binding, controller and viewer. It
+requires the private host credential and original journal custody, and returns
+only `{"released": true}`. A withdrawn read/input grant does not abandon held
+keys or buttons. Cleanup retains its original receipt on an uncertain release;
+it never sends input to another selected target or exposes page data.
+
+`application(replay_operations=...)` installs a trusted resolver returning
+`HostCheckedReplay(runner, run, status, report)` for an **already admitted** host
+operation. `runner` must be its original `CheckedReplay` on this same SDK session,
+operation ID and epoch pair. The resolver must not create/admit work for a lookup
+or supply a second writer. The original host retains reservation, current step
+and frame assertions, report persistence and recovery after a Worker restart.
+
+`POST /replay` carries `binding`, `controller` and `action`. Action kinds are
+`replay-run`, `replay-status`, `replay-report` and explicit `replay-cancel`, all
+with the original `operationId`; `replay-run` also requires exact integer
+`controlEpoch` and `targetEpoch`. Every request requires the private host token
+and a fresh mandatory `host_authorization` assertion. No wire callback, ID or
+status lookup grants access. A repeated run refuses
+`browser_replay_already_submitted`, including after a lost response. Read the
+original report rather than submitting its effects again.
+
+Attaching, detaching or expiring a viewer preserves an active original replay.
+Input journal cleanup and current authorization still run on their existing
+paths. Explicit `connect-existing-extension` and
+`disconnect-existing-extension` refuse `browser_replay_in_progress` (HTTP 409)
+while the original operation is running or its provider is still resolving.
+The check runs both at dispatch and before entering the lifecycle barrier;
+refusal preserves the session, both epochs and original operation ID.
+
+Wait for that operation and read its original report, or deliberately request
+`replay-cancel` under current authority before switching personal Chrome.
+Do not automatically resubmit the replay, invent another operation ID or use
+browser restart as recovery. Explicit cancellation and ordinary browser
+Stop/shutdown retain their original join-and-cleanup contract.
+
+A stored-only reader returns `HostCheckedReplay(None, None, status, report)`.
+It can read the original report after browser closure under the same current
+read authority, without launching a session. Missing server ports refuse
+`browser_replay_provider_required`; ordinary Worker imports still need no
+recording extra. Execution uses the existing `remote` and `record` extras.
+
+`GET /binding` exposes `hostProtocols` version 1 as configuration facts.
+`checkedReplay` requires both resolver and authorization ports;
+`recordingCapture` requires authorization, terminal sink, reconciliation reader
+and accepted-event sink. These facts perform no probe, allocate no native
+resources and establish neither a current grant nor browser readiness.
+
 ## Host-private failure diagnostics
 
 For an existing admitted `BrowserSession`, call

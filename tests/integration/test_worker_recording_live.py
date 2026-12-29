@@ -23,6 +23,7 @@ from tests.integration.personal_recording_disconnect import (
     require_recording_disconnect_refused,
 )
 from tests.integration.worker_recording_diagnostics import transport_diagnostics
+from tests.integration.worker_replay_journey import WorkerReplayJourney
 
 
 async def serve(app):
@@ -154,12 +155,16 @@ async def worker_recording_journey(tmp_path, monkeypatch, *, extension=False):
             await asyncio.to_thread(append)
             events.append(event)
 
+        replay_journey = WorkerReplayJourney(
+            worker, tmp_path, binding, controller, website
+        )
         sdk_app = application(
             worker,
             host_authorization=authority,
             recording_sink=sink,
             recording_reconcile=reconcile,
             recording_event_sink=checkpoint,
+            replay_operations=replay_journey.resolve,
         )
         sdk_app.middlewares.append(
             transport_diagnostics(worker, tmp_path / "worker-transport-failure.json")
@@ -238,6 +243,11 @@ async def worker_recording_journey(tmp_path, monkeypatch, *, extension=False):
                         {"kind": "start", "isHeadless": True, "transport": "cdp"}
                     )
                 original_browser = worker.browser
+                async with http.get(origin + "/binding") as response:
+                    discovery = await response.json()
+                    assert response.status == 200 and discovery["binding"] == binding
+                    assert discovery["browserRunning"] is True
+                    assert discovery["hostProtocols"]["recordingCapture"] is True
                 values = (
                     ["same recorded value"] * 2
                     if extension
@@ -405,10 +415,13 @@ async def worker_recording_journey(tmp_path, monkeypatch, *, extension=False):
                 )
                 if extension:
                     assert worker.session.files is None
+                await replay_journey.exercise(http, origin)
+                if extension:
                     await invoke({"kind": "disconnect-existing-extension"})
                 else:
                     await invoke({"kind": "stop"})
                 assert worker.session is None and worker.browser is None
+                await replay_journey.after_stop(http, origin)
                 checks.append(
                     "original managed lifecycle closes only after retained terminal outcome"
                 )
