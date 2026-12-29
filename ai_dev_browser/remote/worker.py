@@ -1217,6 +1217,11 @@ class Worker:
                     self.save()
 
                 async def disconnect():
+                    recording = self.session._recording if self.session else None
+                    if recording and recording.phase == "storage-unknown":
+                        raise ControlError("browser_recording_write_unconfirmed")
+                    if recording and recording.phase != "saved":
+                        raise ControlError("browser_recording_pending")
                     self.control.epoch += 1
                     self.control.target_epoch += 1
                     await self._stop_browser()

@@ -265,6 +265,18 @@ explicitly disconnect the stopped reference using current epochs after its
 agent barrier. This acquires human control without launching or switching
 Chrome. Stale epochs and a different retained human controller are rejected.
 
+Finish semantic recording before explicitly disconnecting personal Chrome.
+`browser_recording_pending` refuses an active or pending-save recording;
+`browser_recording_write_unconfirmed` refuses an unknown save outcome. Both
+leave the original session, recording, control/target epochs and personal lease
+intact. Use the original `record-stop` with that recording ID and current
+epochs. If its save acknowledgement was lost, restore the original current
+reader and use the existing Stop/read-confirmation path for that same save;
+do not repeat persistence or replace the recording ID. After it is confirmed
+saved, explicitly request disconnect again with current epochs. This guard
+applies to the personal disconnect action; general shutdown retains its
+existing recording cleanup and read-confirmation contract.
+
 `test_existing_worker_live.py` exercises actual Chrome and both WebSocket
 backends: explicit profile verification, two-conversation ownership, rejected
 AI attachment/writes, trusted Unicode input, fresh observation, original cookie,

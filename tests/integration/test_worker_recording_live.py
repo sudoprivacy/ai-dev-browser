@@ -12,9 +12,16 @@ import tempfile
 import aiohttp
 from aiohttp import web
 import pytest
+import psutil
 
-from ai_dev_browser.core import _session
+from ai_dev_browser.core import _session, js_evaluate
 from ai_dev_browser.remote.worker import Worker, application
+from tests.integration.personal_recording_disconnect import (
+    disconnect_snapshot,
+    record_disconnect_observation,
+    require_checkpointed_input,
+    require_recording_disconnect_refused,
+)
 
 
 async def serve(app):
@@ -178,6 +185,11 @@ async def worker_recording_journey(tmp_path, monkeypatch, *, extension=False):
                     ),
                     **action,
                 }
+                disconnect_before = (
+                    disconnect_snapshot(worker)
+                    if extension and action["kind"] == "disconnect-existing-extension"
+                    else None
+                )
                 async with http.post(
                     origin + "/invoke",
                     json={
@@ -187,6 +199,15 @@ async def worker_recording_journey(tmp_path, monkeypatch, *, extension=False):
                     },
                 ) as response:
                     data = await response.json()
+                    if disconnect_before is not None:
+                        record_disconnect_observation(
+                            tmp_path,
+                            private,
+                            worker,
+                            disconnect_before,
+                            response.status,
+                            calls,
+                        )
                     assert response.status == status, data.get("error")
                     return data
 
@@ -220,6 +241,13 @@ async def worker_recording_journey(tmp_path, monkeypatch, *, extension=False):
                     else ["first original tab", "second original tab"]
                 )
                 await invoke({"kind": "navigate", "url": website + "/form"})
+                personal_cookie = hashlib.sha256(str(private).encode()).hexdigest()[:16]
+                if extension:
+                    page = await worker.session._connect_page()
+                    seeded = await page.js(
+                        f"document.cookie='personal_recording_cookie={personal_cookie}; Path=/';document.cookie"
+                    )
+                    assert "personal_recording_cookie=" + personal_cookie in seeded
                 first_target = worker.session.target_id
                 await invoke(
                     {"kind": "record-start", "recordingId": "original-recording"}
@@ -235,6 +263,20 @@ async def worker_recording_journey(tmp_path, monkeypatch, *, extension=False):
                 assert not pending.done()
                 source_release.set()
                 await pending
+                if extension:
+                    await require_checkpointed_input(
+                        private / "original-recording.events.jsonl", values[1]
+                    )
+                    # Let the original writer expose the old implicit interruption
+                    # in a red run; a correct refusal must never enter that writer.
+                    sink_release.set()
+                    try:
+                        await require_recording_disconnect_refused(
+                            invoke, worker, "browser_recording_pending"
+                        )
+                        assert calls == [] and not sink_entered.is_set()
+                    finally:
+                        sink_release.clear()
                 checks.extend(
                     [
                         "existing Worker starts original SDK Chrome without another recording browser",
@@ -328,6 +370,11 @@ async def worker_recording_journey(tmp_path, monkeypatch, *, extension=False):
                 )
                 assert unknown["error"] == "browser_recording_write_unconfirmed"
                 assert (private / "uncertain-recording.json").exists()
+                if extension:
+                    await require_recording_disconnect_refused(
+                        invoke, worker, "browser_recording_write_unconfirmed"
+                    )
+                    assert calls == ["original-recording", "uncertain-recording"]
                 recovered = await invoke(
                     {"kind": "record-stop", "recordingId": "uncertain-recording"}
                 )
@@ -373,6 +420,8 @@ async def worker_recording_journey(tmp_path, monkeypatch, *, extension=False):
                     "transport": "extension" if extension else "cdp",
                     "equalValuesAcrossDistinctNativeTargets": extension,
                     "personalFileTransferUnavailable": extension,
+                    "personalCookie": personal_cookie if extension else None,
+                    "activeAndUnknownRecordingDisconnectRefused": extension,
                     "syntheticHostGrantAndWriterCallbacks": True,
                     "mossworkStoreCanonicalProviderNativeJoinsOrProduction": False,
                 }
@@ -428,6 +477,13 @@ async def test_existing_extension_worker_records_distinct_tabs_and_durable_termi
         )
         assert evidence["equalValuesAcrossDistinctNativeTargets"]
         assert evidence["personalFileTransferUnavailable"]
+        assert evidence["activeAndUnknownRecordingDisconnectRefused"]
+        assert psutil.pid_exists(live_extension.chrome_pid)
+        retained = await live_extension.call(js_evaluate, expression="document.cookie")
+        assert (
+            "personal_recording_cookie=" + evidence["personalCookie"]
+            in retained["result"]
+        )
     finally:
         if process.returncode is None:
             process.terminate()
