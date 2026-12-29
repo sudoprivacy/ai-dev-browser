@@ -8,10 +8,43 @@ import os
 import re
 import shutil
 from contextlib import suppress
+from pathlib import Path
 
 from PIL import ImageGrab
 
 from .page import drag_points
+
+
+def _reserve_private_display(root=Path("/tmp")):
+    """Keep one filesystem-only X server per number across worker processes.
+
+    With the abstract listener disabled, Xvfb -displayfd can unlink a live
+    filesystem socket and reuse its number. Keep the lock inode in the same
+    temporary filesystem as X11. Only the open descriptor carries ownership.
+    """
+    import fcntl
+
+    for number in range(100, 356):
+        path = root / f".adb-X{number}"
+        try:
+            path.mkdir(mode=0o700, exist_ok=True)
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except (FileExistsError, NotADirectoryError, PermissionError):
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not (
+                os.path.lexists(root / f".X{number}-lock")
+                or os.path.lexists(root / ".X11-unix" / f"X{number}")
+            ):
+                return number, fd
+        except BlockingIOError:
+            pass
+        except BaseException:
+            os.close(fd)
+            raise
+        os.close(fd)
+    raise RuntimeError("No private X display available")
 
 
 class XDisplay:
@@ -32,6 +65,7 @@ class XDisplay:
         self.private = private
         self.server = self.manager = None
         self.display = None
+        self._display_fd = None
         self._manager_reader = None
         self._manager_output = b""
 
@@ -42,8 +76,12 @@ class XDisplay:
             return self.display
         self._manager_output = b""
         try:
+            requested = None
+            if self.private:
+                requested, self._display_fd = _reserve_private_display()
             self.server = await asyncio.create_subprocess_exec(
                 "Xvfb",
+                *([f":{requested}"] if self.private else []),
                 "-displayfd",
                 "1",
                 "-screen",
@@ -66,7 +104,9 @@ class XDisplay:
                 .decode()
                 .strip()
             )
-            if not re.fullmatch(r"\d+", number):
+            if not re.fullmatch(r"\d+", number) or (
+                self.private and number != str(requested)
+            ):
                 raise RuntimeError("Owned display did not start")
             self.display = ":" + number
             self.manager = await asyncio.create_subprocess_exec(
@@ -127,6 +167,9 @@ class XDisplay:
                 except TimeoutError:
                     process.kill()
                     await process.wait()
+        if self._display_fd is not None:
+            os.close(self._display_fd)
+            self._display_fd = None
         if self._manager_reader:
             await self._manager_reader
             self._manager_reader = None
