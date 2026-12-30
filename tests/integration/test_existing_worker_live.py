@@ -20,6 +20,7 @@ import psutil
 import pytest
 
 from ai_dev_browser.core import js_evaluate, page_goto
+from tests.integration.file_context_probe import refuse_upload
 from tests.integration.managed_start_journey import managed_personal_roundtrip
 
 
@@ -63,6 +64,7 @@ async def test_existing_profile_worker_handoff_and_disconnect(
     assert "personal_login=" + nonce in seeded["result"]
     lease_root = tmp_path / "shared-personal-leases"
     workers = []
+    file_probes = {}
     controller = "user-" + secrets.token_hex(16)
 
     async with aiohttp.ClientSession() as http:
@@ -146,6 +148,13 @@ async def test_existing_profile_worker_handoff_and_disconnect(
                 initial["session"]["capabilities"]["existingExtensionEpochCheck"]
                 is True
             )
+
+            async def reject_upload(reply, label):
+                return await refuse_upload(
+                    http, origin, host_token, binding, controller, reply, root, label
+                )
+
+            file_probes[name] = reject_upload
             return invoke
 
         def epochs(reply):
@@ -271,6 +280,16 @@ async def test_existing_profile_worker_handoff_and_disconnect(
                 not state["capabilities"]["lifecycle"]
                 and not state["capabilities"]["fileTransfer"]
             )
+            await file_probes["first"](attached, "personal")
+            after_upload_refusal = (await first({"kind": "state"}))["session"]
+            for field in (
+                "browserSessionId",
+                "activeTargetId",
+                "controlEpoch",
+                "targetEpoch",
+                "personalExtension",
+            ):
+                assert after_upload_refusal[field] == state[field]
             second = await start_worker("second")
             conflict = await second(
                 {"kind": "connect-existing-extension", **selected}, expected=409
@@ -361,6 +380,16 @@ async def test_existing_profile_worker_handoff_and_disconnect(
             )
             assert disconnected["session"]["state"] == "stopped"
             assert disconnected["session"]["personalExtension"] is None
+            await file_probes["first"](disconnected, "closed")
+            after_closed_refusal = (await first({"kind": "state"}))["session"]
+            for field in (
+                "browserSessionId",
+                "state",
+                "controlEpoch",
+                "targetEpoch",
+                "personalExtension",
+            ):
+                assert after_closed_refusal[field] == disconnected["session"][field]
             assert psutil.pid_exists(live_extension.chrome_pid), (
                 "Disconnect stopped the user's Chrome"
             )

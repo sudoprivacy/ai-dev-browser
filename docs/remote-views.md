@@ -214,6 +214,28 @@ explicit start intent. Do not mint versions, repeat a possibly sent launch or
 substitute another profile. Host calls omitting both fields and AI callers keep
 their existing behavior. Versions and capability metadata confer no authority;
 the original current host assertion and agent execution barrier still apply.
+For an environment selector closing its managed browser, require
+`session.capabilities.managedCloseForSwitch` to be exactly `true` and send
+`kind: "close-managed-for-switch"` with the original `controlEpoch` and
+`targetEpoch` to the same bound, host-authenticated `/invoke`. Authorize this
+exact action separately; permission for ordinary `stop` does not grant it.
+The capability states protocol support, not current permission or readiness.
+If it is absent, leave the environment unchanged; do not fall back to `stop`.
+
+This atomic action checks the current recording while the original operation
+lock is held. Active/pending saves refuse `browser_recording_pending`; an
+unconfirmed write refuses `browser_recording_write_unconfirmed`. Complete the
+original `record-stop` or its authorized read confirmation using the same
+recording ID, then explicitly request the switch again with current epochs.
+Active or resolving replay, including one admitted while the request waited,
+refuses `browser_replay_in_progress` without cancelling or resubmitting it.
+Wait for the same original operation or deliberately authorize its cancellation.
+A held drag refuses `browser_drag_in_progress` and keeps its native press.
+Successful close returns the actual stopped session and advanced epochs.
+If acknowledgement is lost, observe that original session before another
+lifecycle request. The user's explicit ordinary `stop` retains its existing
+recording interruption, replay drain and browser cleanup semantics.
+
 Host actions use `/invoke`. Raw CDP `command` belongs to `/agent` after the
 normal explicit human return; take control again before later human actions.
 
@@ -273,6 +295,18 @@ If a worker crashed under an AI lease, the restored authenticated host can
 explicitly disconnect the stopped reference using current epochs after its
 agent barrier. This acquires human control without launching or switching
 Chrome. Stale epochs and a different retained human controller are rejected.
+
+Finish semantic recording before explicitly disconnecting personal Chrome.
+`browser_recording_pending` refuses an active or pending-save recording;
+`browser_recording_write_unconfirmed` refuses an unknown save outcome. Both
+leave the original session, recording, control/target epochs and personal lease
+intact. Use the original `record-stop` with that recording ID and current
+epochs. If its save acknowledgement was lost, restore the original current
+reader and use the existing Stop/read-confirmation path for that same save;
+do not repeat persistence or replace the recording ID. After it is confirmed
+saved, explicitly request disconnect again with current epochs. This guard
+applies to the personal disconnect action; general shutdown retains its
+existing recording cleanup and read-confirmation contract.
 
 `test_existing_worker_live.py` exercises actual Chrome and both WebSocket
 backends: explicit profile verification, two-conversation ownership, rejected
@@ -916,6 +950,24 @@ serializes file operations with its profile lease and browser control gate.
 File IDs from another store cannot resolve to a local path. Partial downloads,
 symbolic links and changed file contents are rejected.
 
+Private host `POST /files/receive` stages uploads only while the current managed
+`BrowserSession` holds this Worker's original file store. The check runs under
+the same operation lock after the current host assertion and original epochs
+are confirmed. Personal Chrome, a closed session, or a missing/different store
+returns HTTP 409 `browser_file_transfer_not_supported` without writing bytes.
+A host token or an allocated store alone does not permit staging. A context
+change while the body or operation waits cannot preserve the old upload access.
+
+Observe the same bound session and require its actual managed file context
+before another explicit selection; do not route a personal selection into the
+managed uploads directory or fall back to an unguarded store call. A lost
+response or post-write authorization refusal can follow an accepted write;
+reconcile through the original host before another upload, without automatic
+resubmission. The separately authorized `/files/read` route still reads retained
+original download IDs after native close. Personal Chrome keeps its existing
+native file operations; this upload guard neither intercepts them nor grants
+file access.
+
 For an idle host-owned profile, `files.configure_managed_profile(profile)`
 sets its download directory and disables the save-location prompt. This leaves
 extension settings intact and refuses a running profile. Prepare a signed
@@ -1095,6 +1147,66 @@ or `skill_name="My workflow"` to name the generated draft. The existing Worker
 Defaults still produce a draft. The first Stop fixes the original payload;
 later Stop/reconciliation cannot regenerate it or issue a second persistence
 write with different options.
+
+## Host-owned Worker input and replay
+
+Use the Worker carriers when a trusted host already owns its input journal or
+an admitted checked-replay operation. They call the existing session primitives;
+the SDK allocates no grant, operation, report store or replacement browser.
+
+`Worker(host_input_hooks=HostInputHooks(...))` installs the host's original
+`dispatch`, `release`, synchronous `held` and `owned` journal callbacks. The
+`host-input` action on `/invoke` carries the original viewer, event and exact
+control/target epochs through `BrowserSession.page_operation`. The host's
+translator and journal remain responsible for original commands and durability.
+
+`POST /input/cleanup` takes the original binding, controller and viewer. It
+requires the private host credential and original journal custody, and returns
+only `{"released": true}`. A withdrawn read/input grant does not abandon held
+keys or buttons. Cleanup retains its original receipt on an uncertain release;
+it never sends input to another selected target or exposes page data.
+
+`application(replay_operations=...)` installs a trusted resolver returning
+`HostCheckedReplay(runner, run, status, report)` for an **already admitted** host
+operation. `runner` must be its original `CheckedReplay` on this same SDK session,
+operation ID and epoch pair. The resolver must not create/admit work for a lookup
+or supply a second writer. The original host retains reservation, current step
+and frame assertions, report persistence and recovery after a Worker restart.
+
+`POST /replay` carries `binding`, `controller` and `action`. Action kinds are
+`replay-run`, `replay-status`, `replay-report` and explicit `replay-cancel`, all
+with the original `operationId`; `replay-run` also requires exact integer
+`controlEpoch` and `targetEpoch`. Every request requires the private host token
+and a fresh mandatory `host_authorization` assertion. No wire callback, ID or
+status lookup grants access. A repeated run refuses
+`browser_replay_already_submitted`, including after a lost response. Read the
+original report rather than submitting its effects again.
+
+Attaching, detaching or expiring a viewer preserves an active original replay.
+Input journal cleanup and current authorization still run on their existing
+paths. Explicit `connect-existing-extension` and
+`disconnect-existing-extension` refuse `browser_replay_in_progress` (HTTP 409)
+while the original operation is running or its provider is still resolving.
+The check runs both at dispatch and before entering the lifecycle barrier;
+refusal preserves the session, both epochs and original operation ID.
+
+Wait for that operation and read its original report, or deliberately request
+`replay-cancel` under current authority before switching personal Chrome.
+Do not automatically resubmit the replay, invent another operation ID or use
+browser restart as recovery. Explicit cancellation and ordinary browser
+Stop/shutdown retain their original join-and-cleanup contract.
+
+A stored-only reader returns `HostCheckedReplay(None, None, status, report)`.
+It can read the original report after browser closure under the same current
+read authority, without launching a session. Missing server ports refuse
+`browser_replay_provider_required`; ordinary Worker imports still need no
+recording extra. Execution uses the existing `remote` and `record` extras.
+
+`GET /binding` exposes `hostProtocols` version 1 as configuration facts.
+`checkedReplay` requires both resolver and authorization ports;
+`recordingCapture` requires authorization, terminal sink, reconciliation reader
+and accepted-event sink. These facts perform no probe, allocate no native
+resources and establish neither a current grant nor browser readiness.
 
 ## Host-private failure diagnostics
 

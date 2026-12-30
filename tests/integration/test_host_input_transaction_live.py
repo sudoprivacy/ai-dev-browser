@@ -14,9 +14,18 @@ from ai_dev_browser.core.browser import browser_start, browser_stop
 from ai_dev_browser.core.connection import connect_browser, get_active_tab
 from ai_dev_browser.core.navigation import page_goto
 from ai_dev_browser.remote.session import BrowserSession
+from tests.integration.worker_input_journey import worker_input_journey
 
 CHROME = os.environ.get("AI_DEV_BROWSER_CHROME")
 pytestmark = pytest.mark.skipif(not CHROME, reason="Explicit owned Chrome executable")
+
+
+async def test_worker_original_input_journal_cleanup_over_tcp_after_grant_withdrawal(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(_session, "_DIR", tmp_path / "sessions")
+    monkeypatch.setattr(registry, "_REGISTRY_DIR", tmp_path / "instances")
+    await worker_input_journey(tmp_path)
 
 
 async def test_original_chrome_unicode_and_held_key_cleanup_after_grant_withdrawal(
