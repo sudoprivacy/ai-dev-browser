@@ -315,7 +315,7 @@ class Worker:
                 "activeTargetId": None,
                 "tabs": [],
             }
-            return self._state_reply(live, controller, is_transitioning=True)
+            return self._state_reply(live, controller, [], is_transitioning=True)
         if self.live_drag and not self.live_drag["gesture"].task.done():
             # A drag owns the operation lock until release. Status reads use
             # its already observed target; they must not deadlock its next
@@ -336,7 +336,22 @@ class Worker:
             await check_effect_authorization(before_effect)
             return await self._current_state(controller, before_effect=before_effect)
 
+    async def collect_downloads(self, *, before_effect=None):
+        # A scan may hash new files and commit the same index as an upload.
+        # Drain it under this browser's operation barrier even on cancellation.
+        return await self.control.run(
+            "ai",
+            self.control.epoch,
+            self.control.target_epoch,
+            lambda: asyncio.to_thread(self.files.collect_downloads),
+            observation=True,
+            before_effect=before_effect,
+        )
+
     async def _current_state(self, controller, *, before_effect=None):
+        # A takeover can begin during disk I/O. Read the live page and control
+        # epochs afterwards, never while holding a nested operation barrier.
+        downloads = await self.collect_downloads(before_effect=before_effect)
         live = (
             await self.session.state(
                 **(
@@ -348,11 +363,11 @@ class Worker:
             if self.session
             else {**self.control.snapshot(), "activeTargetId": None, "tabs": []}
         )
-        reply = self._state_reply(live, controller)
+        reply = self._state_reply(live, controller, downloads)
         await check_effect_authorization(before_effect)
         return reply
 
-    def _state_reply(self, live, controller, *, is_transitioning=False):
+    def _state_reply(self, live, controller, downloads, *, is_transitioning=False):
         return {
             "browserSessionId": self.browser["session_id"]
             if self.browser
@@ -417,7 +432,7 @@ class Worker:
             "handoff": self.handoff,
             "dialog": live.get("dialog"),
             "fileChooser": live.get("fileChooser"),
-            "downloads": self.files.collect_downloads(),
+            "downloads": downloads,
         }
 
     async def open_window(self):
@@ -1588,29 +1603,6 @@ class Worker:
         await check_effect_authorization(before_effect)
         return reply
 
-    async def _agent_state(self, before_effect):
-        # Session.state already owns the operation barrier while discovering
-        # externally closed tabs. Do not nest another operation lock around it.
-        async with self.lifecycle:
-            if self.session:
-                live = await self.session.state(before_effect=before_effect)
-                return self._state_reply(live, None)
-
-            async def stopped():
-                return self._state_reply(
-                    {**self.control.snapshot(), "activeTargetId": None, "tabs": []},
-                    None,
-                )
-
-            return await self.control.run(
-                "ai",
-                self.control.epoch,
-                self.control.target_epoch,
-                stopped,
-                observation=True,
-                before_effect=before_effect,
-            )
-
     async def agent(self, action, *, before_effect=None):
         """Run a host-bound invocation; tool arguments never supply its guard.
 
@@ -1632,26 +1624,32 @@ class Worker:
             )
         if kind == "start":
             await self.start(action, "ai", before_effect=before_effect)
-            return {"session": await self.state()}
+            return {"session": await self.state(before_effect=before_effect)}
         if kind == "state" or (kind == "observe" and not self.session):
-            state = await self._agent_state(before_effect)
-            return {"session": state}
+            async with self.lifecycle:
+                return {
+                    "session": await self._current_state(
+                        None, before_effect=before_effect
+                    )
+                }
         if not self.session:
             raise ControlError("browser_not_started")
         # The observe tool intentionally discovers the current target/version.
         # It does not refresh stale versions supplied for an action.
         if kind == "observe" and not {"controlEpoch", "targetEpoch"} & action.keys():
-            state = await self._agent_state(before_effect)
-            if not self.session:
-                raise ControlError("browser_not_started")
-            epoch, target_epoch = state["controlEpoch"], state["targetEpoch"]
+            async with self.lifecycle:
+                if not self.session:
+                    raise ControlError("browser_not_started")
+                # Only the final observation needs the download index.
+                state = await self.session.state(before_effect=before_effect)
+                epoch, target_epoch = state["controlEpoch"], state["targetEpoch"]
         else:
             epoch, target_epoch = self.epochs(action)
         if kind == "observe":
             observation = await self.session.observe(
                 epoch, target_epoch, before_effect=before_effect
             )
-            current = await self.state()
+            current = await self.state(before_effect=before_effect)
             if (
                 current["controlEpoch"] != epoch
                 or current["targetEpoch"] != observation["frame"]["targetEpoch"]
@@ -1685,7 +1683,10 @@ class Worker:
         else:
             raise ControlError("invalid_agent_browser_action")
         self.save()
-        return {"session": await self.state(), "result": result}
+        return {
+            "session": await self.state(before_effect=before_effect),
+            "result": result,
+        }
 
     async def reap_viewers(self):
         while True:
@@ -1730,7 +1731,7 @@ class Worker:
                 or self.session.files is not self.files
             ):
                 raise ControlError("browser_file_transfer_not_supported")
-            return self.files.receive(name, data)
+            return await asyncio.to_thread(self.files.receive, name, data)
 
         received = await self.control.run(
             controller, epoch, target_epoch, receive, before_effect=before_effect
