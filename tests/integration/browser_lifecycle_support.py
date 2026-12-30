@@ -41,6 +41,9 @@ class LifecycleServer:
         self.approvals = []
         self.submissions = []
         self.attempts = []
+        self.oauth_approval_received = threading.Event()
+        self.oauth_reply_release = threading.Event()
+        self.oauth_reply_finished = threading.Event()
         fixture = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -120,7 +123,19 @@ class LifecycleServer:
                     self.respond(b'{"error":"login required"}', status=401)
                 elif self.path == "/approve":
                     fixture.approvals.append(data)
+                    # Keep receipt of the OAuth POST distinct from delivery of
+                    # its reply. The live journey releases this owned fixture
+                    # gate before awaiting the parent's actual UI receipt.
+                    if self.headers.get("Referer") == fixture.url + "/oauth":
+                        fixture.oauth_approval_received.set()
+                        if not fixture.oauth_reply_release.wait(timeout=10):
+                            self.respond(
+                                b'{"error":"OAuth reply not released"}', status=504
+                            )
+                            return
                     self.respond(b'{"approved":true}')
+                    if fixture.oauth_approval_received.is_set():
+                        fixture.oauth_reply_finished.set()
                 elif self.path == "/submit" and fixture.approvals:
                     fixture.submissions.append(data)
                     self.respond(b'{"submitted":true}')
@@ -133,6 +148,7 @@ class LifecycleServer:
         self.thread.start()
 
     def close(self):
+        self.oauth_reply_release.set()
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=5)
