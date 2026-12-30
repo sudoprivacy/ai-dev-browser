@@ -37,12 +37,16 @@ VIEWER = """<!doctype html><meta charset=utf-8><title>Navigation epoch viewer</t
 <label>Insert text<input id=entry></label><button id=insert>Insert</button>
 <script>
 window.startupEvents=[];
+window.moduleState='pending';
 addEventListener('error',event=>window.startupEvents.push({kind:'error',message:event.message,
   resource:event.target?.src,filename:event.filename,line:event.lineno}),true);
 addEventListener('unhandledrejection',event=>window.startupEvents.push({kind:'rejection',reason:String(event.reason)}));
 </script>
 <script type=module>
-import {PageSurface} from '/page-view.js';
+try {
+window.moduleState='loading';
+const {PageSurface}=await import('/page-view.js');
+window.moduleState='loaded';
 window.pending=true;window.errors=[];window.operations=[];window.frames=[];
 const image=document.querySelector('#screen');
 let queue=Promise.resolve();
@@ -81,6 +85,10 @@ document.querySelector('#go').onclick=()=>act({kind:'navigate',url:document.quer
 for(const kind of ['back','forward','reload'])document.querySelector('#'+kind).onclick=()=>act({kind});
 document.querySelector('#insert').onclick=()=>act({kind:'input',input:{kind:'text',text:document.querySelector('#entry').value}});
 window.state=await(await fetch('/state')).json();await capture(state.targetEpoch);
+} catch(error) {
+  window.moduleState='failed';
+  window.startupEvents.push({kind:'module-startup',reason:String(error)});
+}
 </script>"""
 
 
@@ -88,7 +96,7 @@ async def viewer_ready(ui):
     observed = (
         await js_evaluate(
             ui,
-            "({ready:window.pending===false,startupEvents:window.startupEvents||[]})",
+            "({ready:window.pending===false,startupEvents:window.startupEvents||[],moduleState:window.moduleState})",
         )
     )["result"]
     assert not observed["startupEvents"], f"Viewer startup failed: {observed!r}"
@@ -544,7 +552,15 @@ async def test_failed_viewer_module_refuses_before_navigation_or_input(
     requests = []
 
     async def viewer(_request):
-        return web.Response(text=VIEWER, content_type="text/html")
+        # Module refusal must have its own observed rejection path even when a
+        # page handler consumes the legacy global resource-error event first.
+        consume_global_error = """<script>
+addEventListener('error',event=>event.stopImmediatePropagation(),true);
+</script>"""
+        return web.Response(
+            text=VIEWER.replace("<script>", consume_global_error + "<script>", 1),
+            content_type="text/html",
+        )
 
     async def unavailable(request):
         requests.append(request.path)
@@ -585,5 +601,19 @@ async def test_failed_viewer_module_refuses_before_navigation_or_input(
         )
     finally:
         if ui:
+            with contextlib.suppress(Exception):
+                observed = await js_evaluate(
+                    ui,
+                    "({url:location.href,title:document.title,readyState:document.readyState,"
+                    "moduleState:window.moduleState,startupEvents:window.startupEvents,"
+                    "resources:performance.getEntriesByType('resource').map(r=>({name:r.name,responseStatus:r.responseStatus}))})",
+                )
+                (tmp_path / "module-control-final-observation.json").write_text(
+                    json.dumps(
+                        {"requests": requests, "observation": observed}, indent=2
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
             await ui.close()
         await runner.cleanup()
