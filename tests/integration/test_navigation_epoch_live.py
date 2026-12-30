@@ -35,6 +35,12 @@ VIEWER = """<!doctype html><meta charset=utf-8><title>Navigation epoch viewer</t
 <button id=back>Back</button><button id=forward>Forward</button><button id=reload>Reload</button>
 <p id=status>Connecting</p><img id=screen tabindex=0>
 <label>Insert text<input id=entry></label><button id=insert>Insert</button>
+<script>
+window.startupEvents=[];
+addEventListener('error',event=>window.startupEvents.push({kind:'error',message:event.message,
+  resource:event.target?.src,filename:event.filename,line:event.lineno}),true);
+addEventListener('unhandledrejection',event=>window.startupEvents.push({kind:'rejection',reason:String(event.reason)}));
+</script>
 <script type=module>
 import {PageSurface} from '/page-view.js';
 window.pending=true;window.errors=[];window.operations=[];window.frames=[];
@@ -76,6 +82,17 @@ for(const kind of ['back','forward','reload'])document.querySelector('#'+kind).o
 document.querySelector('#insert').onclick=()=>act({kind:'input',input:{kind:'text',text:document.querySelector('#entry').value}});
 window.state=await(await fetch('/state')).json();await capture(state.targetEpoch);
 </script>"""
+
+
+async def viewer_ready(ui):
+    observed = (
+        await js_evaluate(
+            ui,
+            "({ready:window.pending===false,startupEvents:window.startupEvents||[]})",
+        )
+    )["result"]
+    assert not observed["startupEvents"], f"Viewer startup failed: {observed!r}"
+    return observed["ready"]
 
 
 async def navigation_journey(browser, viewer_browser, tmp_path):
@@ -210,7 +227,7 @@ result.textContent=JSON.stringify(await r.json());}};</script>""",
                 return (await js_evaluate(ui, expression))["result"]
 
             async def ready():
-                return await ui_read("window.pending===false")
+                return await viewer_ready(ui)
 
             async def click(html_id):
                 result = await click_by_html_id(ui, html_id)
@@ -472,7 +489,10 @@ result.textContent=JSON.stringify(await r.json());}};</script>""",
             with contextlib.suppress(Exception):
                 observed = await js_evaluate(
                     ui,
-                    "({pending:window.pending,state:window.state,errors:window.errors,operations:window.operations})",
+                    "({pending:window.pending,state:window.state,errors:window.errors,operations:window.operations,"
+                    "startupEvents:window.startupEvents,readyState:document.readyState,"
+                    "resources:performance.getEntriesByType('resource').map(r=>({name:r.name,"
+                    "duration:r.duration,responseStatus:r.responseStatus,transferSize:r.transferSize}))})",
                 )
                 (tmp_path / "failed-ui-observation.json").write_text(
                     json.dumps(observed, indent=2), encoding="utf-8"
@@ -516,3 +536,54 @@ async def test_extension_address_bar_fresh_frame_native_input_and_navigation_rac
         await navigation_journey(browser, navigation_viewer_browser, tmp_path)
     finally:
         await browser.close()
+
+
+async def test_failed_viewer_module_refuses_before_navigation_or_input(
+    navigation_viewer_browser, tmp_path
+):
+    requests = []
+
+    async def viewer(_request):
+        return web.Response(text=VIEWER, content_type="text/html")
+
+    async def unavailable(request):
+        requests.append(request.path)
+        raise web.HTTPServiceUnavailable(text="Original startup negative control")
+
+    async def unexpected_effect(request):
+        requests.append(request.path)
+        raise AssertionError("Module failure must not send a browser operation")
+
+    app = web.Application()
+    app.router.add_get("/viewer", viewer)
+    app.router.add_get("/page-view.js", unavailable)
+    app.router.add_get("/state", unexpected_effect)
+    app.router.add_get("/frame", unexpected_effect)
+    app.router.add_post("/action", unexpected_effect)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    server = web.TCPSite(runner, "127.0.0.1", 0)
+    await server.start()
+    origin = f"http://127.0.0.1:{server._server.sockets[0].getsockname()[1]}"
+    ui = None
+    try:
+        ui = await navigation_viewer_browser.get(origin + "/viewer")
+        with pytest.raises(AssertionError, match="Viewer startup failed"):
+            await wait_for(lambda: viewer_ready(ui), bool)
+        assert requests == ["/page-view.js"]
+        observed = await js_evaluate(
+            ui,
+            "({startupEvents:window.startupEvents,ready:window.pending===false,"
+            "resources:performance.getEntriesByType('resource').map(r=>({name:r.name,responseStatus:r.responseStatus}))})",
+        )
+        assert observed["result"]["ready"] is False
+        assert observed["result"]["startupEvents"]
+        (tmp_path / "viewer-module-failure.json").write_text(
+            json.dumps({"requests": requests, "observation": observed}, indent=2)
+            + "\n",
+            encoding="utf-8",
+        )
+    finally:
+        if ui:
+            await ui.close()
+        await runner.cleanup()
