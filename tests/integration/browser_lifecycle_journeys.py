@@ -719,6 +719,7 @@ server.serve_forever()
             click_by_html_id,
             js_evaluate,
             page_goto,
+            page_screenshot,
             tab_close,
             tab_list,
         )
@@ -759,9 +760,44 @@ server.serve_forever()
             click_by_html_id, html_id="consent", tab_url=self.server.url + "/oauth"
         )
         assert consent["clicked"]
-        await asyncio.to_thread(
-            self.server.wait, lambda: len(self.server.approvals) == 1
-        )
+        # A received POST precedes its reply, the child's postMessage and the
+        # parent's state fetch. Closing the child at that first stage can
+        # discard the acknowledgement. Keep the original ten-second outcome
+        # budget around server confirmation AND the real parent UI receipt.
+        parent_observations = []
+        try:
+            async with asyncio.timeout(10):
+                await asyncio.to_thread(
+                    self.server.wait, lambda: len(self.server.approvals) == 1
+                )
+                assert self.server.oauth_approval_received.is_set()
+                assert not self.server.oauth_reply_finished.is_set()
+                self.server.oauth_reply_release.set()
+                while True:
+                    parent = (
+                        await extension.call(
+                            js_evaluate,
+                            expression="window.serverState",
+                            tab_url=self.server.url + "/popup",
+                        )
+                    )["result"]
+                    parent_observations.append(parent)
+                    if (
+                        isinstance(parent, dict)
+                        and parent.get("logged_in")
+                        and parent.get("approvals") == [{"trusted": True}]
+                    ):
+                        break
+                    await asyncio.sleep(0.05)
+        finally:
+            self.server.oauth_reply_release.set()
+            self.cli.evidence(
+                "worker-oauth-parent-receipt",
+                observations=parent_observations,
+                approvals=self.server.approvals,
+                reply_started=self.server.oauth_approval_received.is_set(),
+                reply_finished=self.server.oauth_reply_finished.is_set(),
+            )
         assert self.server.approvals == [{"trusted": True}]
         assert (await extension.call(tab_close, tab_id=children[0]["id"]))["closed"]
         state = (
@@ -772,6 +808,11 @@ server.serve_forever()
             )
         )["result"]
         assert state["logged_in"] and state["approvals"] == [{"trusted": True}]
+        await extension.call(
+            page_screenshot,
+            tab_url=self.server.url + "/popup",
+            path=str(self.root / "worker-oauth-parent-confirmed.png"),
+        )
         after = (await extension.call(cdp_send, method="AiDevBrowser.debugState"))[
             "result"
         ]
