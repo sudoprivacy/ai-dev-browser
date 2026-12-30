@@ -167,6 +167,15 @@ stopped; a failed or canceled return observation retains human control.
 Viewer disconnect never calls `give_back`. A different viewer does not replace
 the controller without an explicit authorized transfer.
 
+For an `input` action a trusted host may supply an additional async
+`before_input_dispatch` assertion to `BrowserSession.action`. It runs once per
+pending page command, including focus, movement and press. Use it for checks
+such as confirming the signed-in account. Keep the original invocation and
+lease checks in `before_effect`. They also run during preparation and again
+after the dispatch assertion, before the final target and socket checks.
+Both assertions return `None` or raise. Cleanup of an already sent press
+still runs if a later check fails. Other actions reject the input-only hook.
+
 Same-tab `BrowserSession.action` navigation (`navigate`, `reload`, `back`,
 `forward`) also advances `targetEpoch` inside the original operation barrier.
 Queued input and cached frames carrying the old version refuse. The same native

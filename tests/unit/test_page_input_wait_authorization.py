@@ -148,3 +148,67 @@ async def test_input_rechecks_each_wait_but_releases_only_original_pressed_butto
             if method == "Input.dispatchMouseEvent"
         ] == (["mouseMoved"] if boundary == "move" else [])
     assert all(page is original_page for page, _, _ in sent)
+
+
+@pytest.mark.parametrize("change", ["none", "account", "grant", "socket", "target"])
+async def test_input_dispatch_proof_is_specific_to_the_pending_command(change):
+    checks, sent = [], []
+    live = True
+
+    class Page:
+        disconnected = False
+
+        async def call(self, method, params=None, timeout=20):
+            if method == "Page.getLayoutMetrics":
+                return {"cssLayoutViewport": {"clientWidth": 300, "clientHeight": 200}}
+            sent.append(params["type"] if params else method)
+            return {}
+
+    async def current():
+        if not live:
+            raise PermissionError
+
+    async def check_dispatch():
+        nonlocal live
+        checks.append(tuple(sent))
+        if sent and sent[-1] == "mouseMoved":
+            if change == "account":
+                raise PermissionError
+            if change == "grant":
+                live = False
+            if change == "socket":
+                session._page = Page()
+            if change == "target":
+                session.control.change_target()
+
+    session = BrowserSession(SimpleNamespace(_automation_target_id="original"), None)
+    session._page = Page()
+    action = session.action(
+        "ai",
+        0,
+        0,
+        {"kind": "input", "input": {"kind": "click", "x": 20, "y": 20}},
+        before_effect=current,
+        before_input_dispatch=check_dispatch,
+    )
+    if change == "none":
+        await action
+        assert sent == [
+            "Page.bringToFront",
+            "mouseMoved",
+            "mousePressed",
+            "mouseReleased",
+        ]
+    else:
+        with pytest.raises(ControlError):
+            await action
+        assert sent == ["Page.bringToFront", "mouseMoved"]
+    assert checks == [(), ("Page.bringToFront",), ("Page.bringToFront", "mouseMoved")]
+
+
+async def test_dispatch_proof_cannot_be_silently_ignored_on_a_non_input_action():
+    session = BrowserSession(SimpleNamespace(_automation_target_id="original"), None)
+    with pytest.raises(ControlError, match="invalid_browser_action"):
+        await session.action(
+            "ai", 0, 0, {"kind": "reload"}, before_input_dispatch=lambda: None
+        )

@@ -642,6 +642,7 @@ class BrowserSession:
         action: dict,
         *,
         before_effect=None,
+        before_input_dispatch=None,
     ):
         """Use for selected-page actions; navigation returns its new targetEpoch.
 
@@ -657,12 +658,17 @@ class BrowserSession:
             target_epoch: Current target/document epoch from its last frame.
             action: Existing typed action and its arguments on the selected tab.
             before_effect: Current original host authorization assertion.
+            before_input_dispatch: Additional proof for each non-cleanup page
+                input command. Called before the final host and target checks.
 
         Failure:
             Inspect current state and the original operation after a submitted
             failure. Obtain a fresh frame before new input; never automatically
             resend navigation or input after an uncertain acknowledgement.
         """
+
+        if before_input_dispatch is not None and action.get("kind") != "input":
+            raise ControlError("invalid_browser_action")
 
         async def perform():
             kind = action["kind"]
@@ -760,6 +766,8 @@ class BrowserSession:
                 self.control._authorize(actor, epoch, target_epoch, False)
 
                 async def input_current():
+                    if before_input_dispatch is not None:
+                        await check_effect_authorization(before_input_dispatch)
                     await check_effect_authorization(before_effect)
                     self.control._authorize(actor, epoch, target_epoch, False)
                     if self._page is not page or page.disconnected:
