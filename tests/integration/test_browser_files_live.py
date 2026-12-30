@@ -26,7 +26,20 @@ from ai_dev_browser.remote.provision import (
     prepare_managed_extension_profile,
 )
 from ai_dev_browser.remote.session import BrowserSession
+from ai_dev_browser.remote.worker import Worker, application
+from tests.integration.file_context_probe import file_headers, refuse_upload
 from tests.integration.test_remote_view import wait_for
+from tests.integration.test_worker_authorization_live import serve
+
+
+FILE_PAGE_HTML = """<!doctype html><meta charset="utf-8"><title>Browser files</title>
+    <style>body{margin:0}input,a{display:block;margin:24px;width:320px;height:48px}</style>
+    <input id="upload" type="file"><a id="download" href="/download">Download the receipt</a>
+    <script>document.cookie='file_login=present; Path=/; Max-Age=3600';
+    upload.onclick=event=>fetch('/clicked',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({trusted:event.isTrusted})});
+    upload.onchange=async event=>{const file=upload.files[0];
+    await fetch('/receipt',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({name:file.name,text:await file.text(),trusted:event.isTrusted})});};</script>"""
 
 
 @pytest.mark.parametrize(
@@ -51,14 +64,7 @@ async def test_real_file_picker_and_download_keep_profile_and_control(
     downloads = []
     clicks = []
     protocol_events = []
-    html = """<!doctype html><meta charset="utf-8"><title>Browser files</title>
-    <style>body{margin:0}input,a{display:block;margin:24px;width:320px;height:48px}</style>
-    <input id="upload" type="file"><a id="download" href="/download">Download the receipt</a>
-    <script>document.cookie='file_login=present; Path=/; Max-Age=3600';
-    upload.onclick=event=>fetch('/clicked',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({trusted:event.isTrusted})});
-    upload.onchange=async event=>{const file=upload.files[0];
-    await fetch('/receipt',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({name:file.name,text:await file.text(),trusted:event.isTrusted})});};</script>"""
+    html = FILE_PAGE_HTML
 
     async def page(_request):
         return web.Response(text=html, content_type="text/html")
@@ -283,3 +289,207 @@ async def test_real_file_picker_and_download_keep_profile_and_control(
             await client.close()
         await asyncio.to_thread(browser_stop, session_id=launched["session_id"])
         await runner.cleanup()
+
+
+async def test_private_worker_staging_native_selection_and_retained_download_after_close(
+    tmp_path,
+):
+    """One real managed Worker, native selection, download, close and retained read."""
+    payload = ("original private Worker file " + uuid.uuid4().hex).encode()
+    filename = "receipt_" + uuid.uuid4().hex[:8] + ".txt"
+    upload_name = "worker review 文件.txt"
+    receipts, downloads, clicks = [], [], []
+
+    async def page(_request):
+        return web.Response(text=FILE_PAGE_HTML, content_type="text/html")
+
+    async def receive(request):
+        receipt = await request.json()
+        receipt["cookie"] = request.cookies.get("file_login")
+        receipts.append(receipt)
+        return web.json_response({"received": True})
+
+    async def clicked(request):
+        clicks.append(await request.json())
+        return web.json_response({"clicked": True})
+
+    async def download(request):
+        downloads.append(request.cookies.get("file_login"))
+        return web.Response(
+            body=payload,
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    website = web.Application()
+    website.add_routes(
+        [
+            web.get("/", page),
+            web.post("/receipt", receive),
+            web.post("/clicked", clicked),
+            web.get("/download", download),
+        ]
+    )
+    website_runner, url = await serve(website)
+    root = tmp_path / "worker"
+    worker = Worker(
+        root,
+        "host-file-fixture",
+        "agent-file-fixture",
+        display_mode="native",
+        chrome_path=os.environ.get("AI_DEV_BROWSER_CHROME"),
+        chrome_args=["--no-sandbox"] if sys.platform == "linux" else [],
+        require_host_authorization=True,
+    )
+    binding = {
+        "orgId": "file-fixture",
+        "userId": "original-user",
+        "sessionId": "original-files",
+    }
+    controller = "user-file-fixture"
+    calls = []
+
+    async def authorization(request, original_binding, original_controller, action):
+        assert original_binding == binding and original_controller == controller
+        calls.append(action["kind"])
+
+        async def current():
+            return None
+
+        return current
+
+    runner, origin = await serve(application(worker, host_authorization=authorization))
+    try:
+        async with aiohttp.ClientSession(
+            headers={"Authorization": "Bearer host-file-fixture"}
+        ) as http:
+
+            def epochs():
+                return {
+                    "controlEpoch": worker.control.epoch,
+                    "targetEpoch": worker.control.target_epoch,
+                }
+
+            async def host(action):
+                async with http.post(
+                    origin + "/invoke",
+                    json={
+                        "binding": binding,
+                        "controller": controller,
+                        "action": action,
+                    },
+                ) as response:
+                    result = await response.json()
+                    assert response.status == 200, result
+                    return result
+
+            started = await host(
+                {"kind": "start", "isHeadless": True, "transport": "cdp", **epochs()}
+            )
+            native_id = started["session"]["browserSessionId"]
+            original_session, original_store = worker.session, worker.files
+            assert original_session.files is original_store
+            await host({"kind": "navigate", "url": url + "/", **epochs()})
+            driver = await worker.session._connect_page()  # Read-only oracle.
+            await host(
+                {
+                    "kind": "input",
+                    "input": {"kind": "click", "x": 100, "y": 45},
+                    **epochs(),
+                }
+            )
+            chooser = await wait_for(
+                lambda: asyncio.sleep(0, result=worker.session.file_chooser()), bool
+            )
+            state = (await host({"kind": "state"}))["session"]
+            async with http.post(
+                origin + "/files/receive",
+                data=payload,
+                headers=file_headers(binding, controller, state, name=upload_name),
+            ) as response:
+                uploaded = await response.json()
+                assert response.status == 200, uploaded
+            upload = uploaded["file"]
+            assert (
+                original_store.path(upload["id"], kind="upload").read_bytes() == payload
+            )
+            await host(
+                {
+                    "kind": "upload-files",
+                    "chooserId": chooser["id"],
+                    "fileIds": [upload["id"]],
+                    **epochs(),
+                }
+            )
+            await wait_for(lambda: asyncio.sleep(0, result=receipts), bool)
+            assert receipts == [
+                {
+                    "name": upload_name,
+                    "text": payload.decode(),
+                    "trusted": True,
+                    "cookie": "present",
+                }
+            ]
+            assert clicks == [{"trusted": True}]
+            await host(
+                {
+                    "kind": "input",
+                    "input": {"kind": "click", "x": 100, "y": 115},
+                    **epochs(),
+                }
+            )
+            completed = await wait_for(
+                lambda: asyncio.to_thread(original_store.collect_downloads), bool
+            )
+            assert len(completed) == 1 and downloads == ["present"]
+            item = completed[0]
+            assert item["name"] == filename and item["bytes"] == len(payload)
+            assert item["sha256"] == hashlib.sha256(payload).hexdigest()
+            assert worker.session is original_session and worker.files is original_store
+            assert worker.browser["session_id"] == native_id
+            image = await driver.call("Page.captureScreenshot", {"format": "png"})
+            (tmp_path / "worker-files-after-native-selection.png").write_bytes(
+                base64.b64decode(image["data"])
+            )
+            stopped = await host({"kind": "stop", **epochs()})
+            assert stopped["session"]["state"] == "stopped"
+            assert worker.session is None and worker.browser is None
+            refusal = await refuse_upload(
+                http,
+                origin,
+                "host-file-fixture",
+                binding,
+                controller,
+                stopped,
+                root,
+                "closed",
+            )
+            async with http.post(
+                origin + "/files/read",
+                headers=file_headers(
+                    binding, controller, stopped["session"], file_id=item["id"]
+                ),
+            ) as response:
+                assert response.status == 200 and await response.read() == payload
+            assert (
+                original_store.path(item["id"], kind="download").read_bytes() == payload
+            )
+            (tmp_path / "worker-file-context-evidence.json").write_text(
+                json.dumps(
+                    {
+                        "nativeSessionId": native_id,
+                        "managedUpload": upload,
+                        "nativeDownload": item,
+                        "trustedReceipt": receipts,
+                        "sameOriginalSessionAndStore": True,
+                        "closedUploadRefusal": refusal,
+                        "retainedReadAfterNativeClose": True,
+                        "hostAuthorizationCalls": calls,
+                        "actualChromeWorkerAndTcp": True,
+                        "hostPrincipalsAreFixtures": True,
+                    },
+                    indent=2,
+                )
+            )
+    finally:
+        await runner.cleanup()
+        await website_runner.cleanup()

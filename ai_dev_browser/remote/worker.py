@@ -1690,6 +1690,12 @@ class Worker:
         self.require_host_assertion(before_effect)
 
         async def receive():
+            if (
+                self.personal_reference is not None
+                or self.session is None
+                or self.session.files is not self.files
+            ):
+                raise ControlError("browser_file_transfer_not_supported")
             return self.files.receive(name, data)
 
         received = await self.control.run(

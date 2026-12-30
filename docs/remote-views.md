@@ -928,6 +928,24 @@ serializes file operations with its profile lease and browser control gate.
 File IDs from another store cannot resolve to a local path. Partial downloads,
 symbolic links and changed file contents are rejected.
 
+Private host `POST /files/receive` stages uploads only while the current managed
+`BrowserSession` holds this Worker's original file store. The check runs under
+the same operation lock after the current host assertion and original epochs
+are confirmed. Personal Chrome, a closed session, or a missing/different store
+returns HTTP 409 `browser_file_transfer_not_supported` without writing bytes.
+A host token or an allocated store alone does not permit staging. A context
+change while the body or operation waits cannot preserve the old upload access.
+
+Observe the same bound session and require its actual managed file context
+before another explicit selection; do not route a personal selection into the
+managed uploads directory or fall back to an unguarded store call. A lost
+response or post-write authorization refusal can follow an accepted write;
+reconcile through the original host before another upload, without automatic
+resubmission. The separately authorized `/files/read` route still reads retained
+original download IDs after native close. Personal Chrome keeps its existing
+native file operations; this upload guard neither intercepts them nor grants
+file access.
+
 For an idle host-owned profile, `files.configure_managed_profile(profile)`
 sets its download directory and disables the save-location prompt. This leaves
 extension settings intact and refuses a running profile. Prepare a signed
