@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import ai_dev_browser
 from ai_dev_browser.remote import worker_input
 from ai_dev_browser.remote.control import ControlError
 from ai_dev_browser.remote.session import BrowserSession
@@ -14,6 +15,11 @@ from ai_dev_browser.remote.worker_input import HostInputHooks, WorkerHostInput
 
 async def allowed():
     return None
+
+
+@pytest.fixture(autouse=True)
+def independent_working_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
 
 
 class Page:
@@ -34,7 +40,9 @@ class Page:
 
 
 async def fixture_host():
-    assert Path(worker_input.__file__).resolve().is_relative_to(Path.cwd().resolve())
+    assert Path(worker_input.__file__).resolve() == (
+        Path(ai_dev_browser.__file__).resolve().parent / "remote" / "worker_input.py"
+    )
     session = BrowserSession(
         SimpleNamespace(_automation_target_id="original-target"), None
     )
