@@ -108,9 +108,18 @@ async def startup_target_journey(
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
     url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/first"
+    actor_url = url.replace("/first", "/network-ready")
 
     def launch(**options):
         nonlocal process
+        # This independent startup actor is a real initial Chrome page. Begin
+        # its network context at process launch, alongside CDP discovery, so
+        # serial debug setup does not consume its original preparation budget.
+        options["start_url"] = actor_url
+        options["override_default_args"] = {
+            **(options.get("override_default_args") or {}),
+            "--no-startup-window": None,
+        }
         options["extra_args"] = [
             *(options.get("extra_args") or []),
             f"--log-net-log={folder / 'startup-netlog.json'}",
@@ -180,17 +189,21 @@ async def startup_target_journey(
                     ),
                 )
                 await root.call("Target.setDiscoverTargets", {"discover": True})
-                pages = (await root.call("Target.getTargets"))["targetInfos"]
-                pages = [item for item in pages if item["type"] == "page"]
-                # This independent actor owns its early page and can finish
-                # startup later, while the SDK uses a different owned target.
-                early_id = (
-                    pages[0]["targetId"]
-                    if pages
-                    else (
-                        await root.call("Target.createTarget", {"url": "about:blank"})
-                    )["targetId"]
-                )
+
+                async def startup_actor():
+                    pages = (await root.call("Target.getTargets"))["targetInfos"]
+                    return next(
+                        (
+                            item
+                            for item in pages
+                            if item["type"] == "page" and item["url"] == actor_url
+                        ),
+                        None,
+                    )
+
+                # Observe the actual CLI-created actor, never a substitute page.
+                early = await wait_for(startup_actor, bool, timeout=10)
+                early_id = early["targetId"]
                 actor = CDP(
                     await http.ws_connect(
                         f"ws://127.0.0.1:{port}/devtools/page/{early_id}"
@@ -209,19 +222,11 @@ async def startup_target_journey(
                     timeout=10,
                 )
                 timeline.append({"phase": "actor-document-ready"})
-                # Establish the independent actor's network context before the
-                # owned-target race. Windows netlog showed the first /first
-                # navigation waiting for cold cookie-store initialization until
-                # after its HTTP-request deadline. DOMContentLoaded on blank
-                # alone does not establish this precondition. This remains
-                # inside the original ten-second actor preparation budget;
-                # owned-target navigation and all fault deadlines stay intact.
-                warmup = await actor.call(
-                    "Page.navigate",
-                    {"url": url.replace("/first", "/network-ready")},
-                )
-                assert not warmup.get("errorText"), warmup
-                await actor.wait_navigation(warmup, timeout=10)
+                # Its one initial HTTP response proves the same profile's
+                # network context is ready. The outer original ten-second
+                # deadline still covers launch, CDP and this document; the SDK
+                # and deliberately held application request have not begun.
+                assert await actor.js("location.href") == actor_url
                 assert (
                     await actor.js(
                         "document.querySelector('#network-ready')?.textContent"
