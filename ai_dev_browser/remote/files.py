@@ -158,6 +158,13 @@ class BrowserFiles:
 
     def path(self, file_id, *, kind=None):
         """Resolve a known file, rejecting changed content and symbolic links."""
+        return self._verified_file(file_id, kind)[0]
+
+    def read_download(self, file_id):
+        """Return the exact bytes checked against this session's download index."""
+        return self._verified_file(file_id, "download")[1]
+
+    def _verified_file(self, file_id, kind):
         self._check_directories()
         entry = self._index.get(file_id) if isinstance(file_id, str) else None
         if not entry or (kind is not None and entry["kind"] != kind):
@@ -174,11 +181,18 @@ class BrowserFiles:
                 or path.stat().st_size != entry["bytes"]
             ):
                 raise ValueError
-            if hashlib.sha256(path.read_bytes()).hexdigest() != entry["sha256"]:
+            # A writer may replace or grow the file after stat. Bound the read
+            # and keep this snapshot for callers that need the content.
+            with path.open("rb") as source:
+                data = source.read(entry["bytes"] + 1)
+            if (
+                len(data) != entry["bytes"]
+                or hashlib.sha256(data).hexdigest() != entry["sha256"]
+            ):
                 raise ValueError
         except (OSError, ValueError):
             raise ControlError("browser_file_changed") from None
-        return path
+        return path, data
 
     def browser_path(self, file_id, *, kind=None):
         """Represent the SAME verified owned file for the native browser.

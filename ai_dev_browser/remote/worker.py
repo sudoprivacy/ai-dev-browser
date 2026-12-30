@@ -1936,14 +1936,7 @@ def application(
         if not isinstance(context.get("fileId"), str):
             raise ControlError("browser_file_not_found")
         await check_effect_authorization(before_effect)
-        path = worker.files.path(context["fileId"], kind="download")
-        data = path.read_bytes()
-        metadata = worker.files.metadata(context["fileId"])
-        if (
-            len(data) != metadata["bytes"]
-            or hashlib.sha256(data).hexdigest() != metadata["sha256"]
-        ):
-            raise ControlError("browser_file_changed")
+        data = await asyncio.to_thread(worker.files.read_download, context["fileId"])
         await check_effect_authorization(before_effect)
         return web.Response(body=data, content_type="application/octet-stream")
 
