@@ -208,14 +208,22 @@ class WorkerReplayJourney:
                 assert not run.stop_requested, (
                     "viewer cancelled accepted original replay"
                 )
-            for kind in ("connect-existing-extension", "disconnect-existing-extension"):
+            for kind in (
+                "connect-existing-extension",
+                "disconnect-existing-extension",
+                "close-managed-for-switch",
+            ):
                 await asyncio.wait_for(
                     self.switch(
                         http,
                         origin,
                         kind,
                         status=409,
-                        **(personal or {"sessionId": "unused", "profileId": "unused"}),
+                        **(
+                            (personal or {"sessionId": "unused", "profileId": "unused"})
+                            if kind != "close-managed-for-switch"
+                            else {}
+                        ),
                     ),
                     3,
                 )

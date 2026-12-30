@@ -205,6 +205,28 @@ explicit start intent. Do not mint versions, repeat a possibly sent launch or
 substitute another profile. Host calls omitting both fields and AI callers keep
 their existing behavior. Versions and capability metadata confer no authority;
 the original current host assertion and agent execution barrier still apply.
+For an environment selector closing its managed browser, require
+`session.capabilities.managedCloseForSwitch` to be exactly `true` and send
+`kind: "close-managed-for-switch"` with the original `controlEpoch` and
+`targetEpoch` to the same bound, host-authenticated `/invoke`. Authorize this
+exact action separately; permission for ordinary `stop` does not grant it.
+The capability states protocol support, not current permission or readiness.
+If it is absent, leave the environment unchanged; do not fall back to `stop`.
+
+This atomic action checks the current recording while the original operation
+lock is held. Active/pending saves refuse `browser_recording_pending`; an
+unconfirmed write refuses `browser_recording_write_unconfirmed`. Complete the
+original `record-stop` or its authorized read confirmation using the same
+recording ID, then explicitly request the switch again with current epochs.
+Active or resolving replay, including one admitted while the request waited,
+refuses `browser_replay_in_progress` without cancelling or resubmitting it.
+Wait for the same original operation or deliberately authorize its cancellation.
+A held drag refuses `browser_drag_in_progress` and keeps its native press.
+Successful close returns the actual stopped session and advanced epochs.
+If acknowledgement is lost, observe that original session before another
+lifecycle request. The user's explicit ordinary `stop` retains its existing
+recording interruption, replay drain and browser cleanup semantics.
+
 Host actions use `/invoke`. Raw CDP `command` belongs to `/agent` after the
 normal explicit human return; take control again before later human actions.
 

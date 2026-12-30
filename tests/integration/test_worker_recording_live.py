@@ -24,6 +24,10 @@ from tests.integration.personal_recording_disconnect import (
 )
 from tests.integration.worker_recording_diagnostics import transport_diagnostics
 from tests.integration.worker_replay_journey import WorkerReplayJourney
+from tests.integration.managed_switch_observation import (
+    record_switch,
+    require_switch_refused,
+)
 
 
 async def serve(app):
@@ -34,7 +38,9 @@ async def serve(app):
     return runner, f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
 
 
-async def worker_recording_journey(tmp_path, monkeypatch, *, extension=False):
+async def worker_recording_journey(
+    tmp_path, monkeypatch, *, extension=False, stop_active=False
+):
     async def form(request):
         return web.Response(
             text='<!doctype html><meta charset="utf-8"><title>Original recorder</title><label>Query<input id="query" name="query" style="width:200px;height:36px"></label>',
@@ -49,6 +55,7 @@ async def worker_recording_journey(tmp_path, monkeypatch, *, extension=False):
         Path(parent).mkdir(parents=True, exist_ok=True)
     source_entered, source_release = asyncio.Event(), asyncio.Event()
     sink_entered, sink_release = asyncio.Event(), asyncio.Event()
+    uncertain_entered, uncertain_release = asyncio.Event(), asyncio.Event()
     calls = []
     event_calls = {}
     frame_count = 0
@@ -108,6 +115,9 @@ async def worker_recording_journey(tmp_path, monkeypatch, *, extension=False):
             if payload["recordingId"] == "original-recording":
                 sink_entered.set()
                 await sink_release.wait()
+            elif not extension:
+                uncertain_entered.set()
+                await uncertain_release.wait()
 
             def write():
                 path = private / (payload["recordingId"] + ".json")
@@ -239,7 +249,7 @@ async def worker_recording_journey(tmp_path, monkeypatch, *, extension=False):
                     state = (await invoke({"kind": "state"}))["session"]
                     assert state["capabilities"]["fileTransfer"] is False
                 else:
-                    await invoke(
+                    initial = await invoke(
                         {"kind": "start", "isHeadless": True, "transport": "cdp"}
                     )
                 original_browser = worker.browser
@@ -266,6 +276,52 @@ async def worker_recording_journey(tmp_path, monkeypatch, *, extension=False):
                     {"kind": "record-start", "recordingId": "original-recording"}
                 )
                 await input_value(values[0])
+                if stop_active:
+                    assert not extension
+                    await require_checkpointed_input(
+                        private / "original-recording.events.jsonl", values[0]
+                    )
+                    before_stop = disconnect_snapshot(worker)
+                    sink_release.set()
+                    await invoke({"kind": "stop"})
+                    terminal = json.loads(
+                        (private / "original-recording.json").read_bytes()
+                    )
+                    assert terminal["recordingId"] == "original-recording"
+                    assert (
+                        terminal["status"] == "failed"
+                        and terminal["error"] == "browser_recording_interrupted"
+                    )
+                    assert terminal["draft"] is None and terminal["snapshot"] is None
+                    assert calls == ["original-recording"]
+                    assert worker.session is None and worker.browser is None
+                    (tmp_path / "explicit-stop-active-recording.json").write_text(
+                        json.dumps(
+                            {
+                                "before": before_stop,
+                                "terminal": terminal,
+                                "writerCalls": calls,
+                                "nativeClosed": True,
+                                "ordinaryStopIntentPreserved": True,
+                                "actualWorkerHttpAndChrome": True,
+                                "hostAuthorityAndWriterAreFixtures": True,
+                            },
+                            indent=2,
+                        )
+                        + "\n"
+                    )
+                    return
+                if not extension:
+                    await require_checkpointed_input(
+                        private / "original-recording.events.jsonl", values[0]
+                    )
+                    await require_switch_refused(
+                        invoke, worker, tmp_path, calls, "browser_recording_pending"
+                    )
+                    assert (
+                        initial["session"]["capabilities"]["managedCloseForSwitch"]
+                        is True
+                    )
                 await invoke({"kind": "new-tab"})
                 second_target = worker.session.target_id
                 assert first_target != second_target
@@ -373,14 +429,56 @@ async def worker_recording_journey(tmp_path, monkeypatch, *, extension=False):
                     "document.querySelector('#query').value"
                 )
                 assert "uncertain final value" in observed_value
-                unknown = await invoke(
-                    {
-                        "kind": "record-stop",
-                        "recordingId": "uncertain-recording",
-                        "generateSteps": False,
-                    },
-                    status=409,
+                unknown_request = asyncio.create_task(
+                    invoke(
+                        {
+                            "kind": "record-stop",
+                            "recordingId": "uncertain-recording",
+                            "generateSteps": False,
+                        },
+                        status=409,
+                    )
                 )
+                switch_pending = None
+                if not extension:
+                    await asyncio.wait_for(uncertain_entered.wait(), 10)
+                    pending_snapshot = disconnect_snapshot(worker)
+                    assert pending_snapshot["phase"] == "pending-save"
+                    close_entered = asyncio.Event()
+                    original_lifecycle = worker.lifecycle_action
+
+                    async def observed_lifecycle(actor, action, **options):
+                        if action["kind"] == "close-managed-for-switch":
+                            close_entered.set()
+                        return await original_lifecycle(actor, action, **options)
+
+                    worker.lifecycle_action = observed_lifecycle
+                    switch_pending = asyncio.create_task(
+                        invoke({"kind": "close-managed-for-switch"}, status=409)
+                    )
+                    await asyncio.wait_for(close_entered.wait(), 3)
+                    assert not switch_pending.done()
+                    assert disconnect_snapshot(worker) == pending_snapshot
+                    uncertain_release.set()
+                unknown = await unknown_request
+                if switch_pending is not None:
+                    guarded = await asyncio.wait_for(switch_pending, 3)
+                    worker.lifecycle_action = original_lifecycle
+                    assert guarded == {"error": "browser_recording_write_unconfirmed"}
+                    assert worker.control.snapshot() == pending_snapshot["control"]
+                    assert (
+                        worker.browser is original_browser
+                        and worker.session is not None
+                    )
+                    record_switch(
+                        tmp_path,
+                        worker,
+                        pending_snapshot,
+                        guarded,
+                        calls,
+                        waitedForOriginalSave=True,
+                        noCloseWhilePending=True,
+                    )
                 assert unknown["error"] == "browser_recording_write_unconfirmed"
                 assert (private / "uncertain-recording.json").exists()
                 if extension:
@@ -388,6 +486,14 @@ async def worker_recording_journey(tmp_path, monkeypatch, *, extension=False):
                         invoke, worker, "browser_recording_write_unconfirmed"
                     )
                     assert calls == ["original-recording", "uncertain-recording"]
+                else:
+                    await require_switch_refused(
+                        invoke,
+                        worker,
+                        tmp_path,
+                        calls,
+                        "browser_recording_write_unconfirmed",
+                    )
                 recovered = await invoke(
                     {"kind": "record-stop", "recordingId": "uncertain-recording"}
                 )
@@ -419,7 +525,21 @@ async def worker_recording_journey(tmp_path, monkeypatch, *, extension=False):
                 if extension:
                     await invoke({"kind": "disconnect-existing-extension"})
                 else:
-                    await invoke({"kind": "stop"})
+                    saved_snapshot = disconnect_snapshot(worker)
+                    closed = await invoke({"kind": "close-managed-for-switch"})
+                    assert closed["session"]["state"] == "stopped"
+                    assert (
+                        closed["session"]["capabilities"]["managedCloseForSwitch"]
+                        is True
+                    )
+                    record_switch(
+                        tmp_path,
+                        worker,
+                        saved_snapshot,
+                        closed,
+                        calls,
+                        safelyClosedSavedRecording=True,
+                    )
                 assert worker.session is None and worker.browser is None
                 await replay_journey.after_stop(http, origin)
                 checks.append(
@@ -447,6 +567,7 @@ async def worker_recording_journey(tmp_path, monkeypatch, *, extension=False):
             finally:
                 source_release.set()
                 sink_release.set()
+                uncertain_release.set()
                 await sdk_runner.cleanup()
                 await site_runner.cleanup()
 
@@ -455,6 +576,12 @@ async def test_existing_worker_records_tab_switch_and_durable_terminal_once(
     tmp_path, monkeypatch
 ):
     await worker_recording_journey(tmp_path, monkeypatch)
+
+
+async def test_explicit_worker_stop_still_interrupts_original_active_recording(
+    tmp_path, monkeypatch
+):
+    await worker_recording_journey(tmp_path, monkeypatch, stop_active=True)
 
 
 async def extension_recording_child(tmp_path):
