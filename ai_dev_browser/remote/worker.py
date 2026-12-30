@@ -370,6 +370,7 @@ class Worker:
             if self.browser
             else "extension",
             "capabilities": {
+                "managedCloseForSwitch": True,
                 "managedStartWithEpochs": not is_transitioning
                 and self._can_start_managed(controller),
                 "authorizedPageLaunch": (
@@ -989,11 +990,19 @@ class Worker:
             await self.display.close()
             self.display = None
 
+    def _require_recording_saved_for_switch(self):
+        recording = self.session._recording if self.session else None
+        if recording and recording.phase == "storage-unknown":
+            raise ControlError("browser_recording_write_unconfirmed")
+        if recording and recording.phase != "saved":
+            raise ControlError("browser_recording_pending")
+
     async def lifecycle_action(self, actor, action, *, before_effect=None):
         await self._authorize_lifecycle_cleanup(actor, before_effect)
         if self.personal_reference is not None:
             raise ControlError("browser_existing_extension_requires_disconnect")
         kind = action.get("kind")
+        switch_close = kind == "close-managed-for-switch"
         if kind == "restart":
             if action.get("acknowledgeStateLoss") is not True:
                 raise ControlError("browser_restart_acknowledgement_required")
@@ -1003,6 +1012,9 @@ class Worker:
                 raise ControlError("explicit_browser_launch_mode_required")
         epoch, target_epoch = self.epochs(action)
         if self.live_drag and not self.live_drag["gesture"].task.done():
+            if switch_close:
+                self.control._authorize(actor, epoch, target_epoch, False)
+                raise ControlError("browser_drag_in_progress")
             # Accept the original lifecycle intent, then drain its own input.
             # The cancellation fences coordinates without invalidating that
             # same Stop/Restart intent or accepting another ownership change.
@@ -1017,9 +1029,11 @@ class Worker:
                 raise ControlError("stale_browser_operation")
             epoch = self.control.epoch
             self.control._authorize(actor, epoch, target_epoch, False)
-        async with self.changing_lifecycle():
+        async with self.changing_lifecycle(require_idle_replay=switch_close):
 
             async def perform():
+                if switch_close:
+                    self._require_recording_saved_for_switch()
                 # Fence queued coordinates before closing any browser resource.
                 # Recovery never resumes plans from before this transition.
                 self.control.epoch += 1
@@ -1326,11 +1340,7 @@ class Worker:
                     self.save()
 
                 async def disconnect():
-                    recording = self.session._recording if self.session else None
-                    if recording and recording.phase == "storage-unknown":
-                        raise ControlError("browser_recording_write_unconfirmed")
-                    if recording and recording.phase != "saved":
-                        raise ControlError("browser_recording_pending")
+                    self._require_recording_saved_for_switch()
                     self.control.epoch += 1
                     self.control.target_epoch += 1
                     await self._stop_browser()
@@ -1342,7 +1352,7 @@ class Worker:
                 )
         elif kind == "start":
             await self.start(action, controller, **authorization)
-        elif kind in ("stop", "restart"):
+        elif kind in ("stop", "restart", "close-managed-for-switch"):
             return await self.lifecycle_action(controller, action, **authorization)
         elif kind == "return":
             return await self.give_back(controller, action, **authorization)

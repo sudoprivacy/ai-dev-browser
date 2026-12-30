@@ -53,14 +53,17 @@ async def test_headless_page_drag_updates_pixels_before_release(
 
     async with aiohttp.ClientSession() as http:
 
-        async def host(action):
+        async def host(action, *, expected_error=None):
             async with http.post(
                 origin + "/invoke",
                 headers={"Authorization": "Bearer " + host_token},
                 json={"binding": binding, "controller": controller, "action": action},
             ) as response:
                 value = await response.json()
-                assert response.status == 200, (response.status, value)
+                if expected_error:
+                    assert response.status == 409 and value == {"error": expected_error}
+                else:
+                    assert response.status == 200, (response.status, value)
                 return value
 
         async def source():
@@ -122,6 +125,35 @@ async def test_headless_page_drag_updates_pixels_before_release(
             assert held["pan"] == {"x": -100, "y": -50}
             assert held["events"] and all(event["trusted"] for event in held["events"])
             assert not any(event["kind"] == "pointerup" for event in held["events"])
+            original_drag = worker.live_drag
+            original_control = worker.control.snapshot()
+            refused = await asyncio.wait_for(
+                host(
+                    {"kind": "close-managed-for-switch", **epochs(state)},
+                    expected_error="browser_drag_in_progress",
+                ),
+                3,
+            )
+            assert (
+                worker.live_drag is original_drag
+                and not original_drag["gesture"].task.done()
+            )
+            assert worker.control.snapshot() == original_control
+            assert await source() == held
+            (tmp_path / "managed-switch-live-drag.json").write_text(
+                json.dumps(
+                    {
+                        "refusal": refused,
+                        "before": original_control,
+                        "after": worker.control.snapshot(),
+                        "nativePressStillHeld": True,
+                        "sameOriginalGesture": True,
+                        "source": held,
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
             frame = await asyncio.wait_for(
                 host(
                     {
