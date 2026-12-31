@@ -161,3 +161,51 @@ async def test_revoked_focus_keeps_the_original_tab_for_takeover(
         )
     finally:
         await worker.close()
+
+
+async def test_private_startup_timeout_then_reopen_same_profile(monkeypatch, tmp_path):
+    from ai_dev_browser.core.config import STARTUP_TIMEOUT_ENV
+    from ai_dev_browser.remote import chromium_pipe
+
+    calls = []
+    original = chromium_pipe.CDP.call
+    stalled = asyncio.Event()
+    failed_child = None
+
+    async def observe(self, method, *args, **kwargs):
+        nonlocal failed_child
+        if method in ("Target.attachToBrowserTarget", "Target.createTarget"):
+            calls.append((method, kwargs.get("timeout", "default")))
+        if method == "Target.attachToBrowserTarget" and not stalled.is_set():
+            failed_child = self.ws.process
+            stalled.set()
+            await asyncio.Event().wait()
+        return await original(self, method, *args, **kwargs)
+
+    worker = PrivateWorker(tmp_path, "host", "agent")
+    worker.bind({"orgId": "org", "userId": "owner", "sessionId": "cold"})
+    action = {"isHeadless": True, "transport": "cdp"}
+    monkeypatch.setattr(chromium_pipe.CDP, "call", observe)
+    try:
+        with monkeypatch.context() as cold:
+            cold.setenv(STARTUP_TIMEOUT_ENV, "0.1")
+            with pytest.raises(ControlError, match="browser_start_failed") as error:
+                await asyncio.wait_for(worker.start(action, "owner"), timeout=12)
+        assert isinstance(error.value.__cause__, asyncio.TimeoutError)
+        assert stalled.is_set() and failed_child.returncode is not None
+        assert worker._pipe is None
+
+        calls.clear()
+        await worker.start(action, "owner")
+        client = worker._pipe.client
+        await client.connection.disconnect()
+        await client.connection.connect()
+        await client.update_targets()
+        assert client._automation_target_id in {str(t.target_id) for t in client.tabs}
+        assert calls == [
+            ("Target.attachToBrowserTarget", None),
+            ("Target.createTarget", None),
+            ("Target.attachToBrowserTarget", "default"),
+        ]
+    finally:
+        await worker.close()

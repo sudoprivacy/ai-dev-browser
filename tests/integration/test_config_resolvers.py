@@ -37,7 +37,7 @@ def test_default_when_env_absent(monkeypatch):
     assert resolve_startup_timeout(None) == DEFAULT_STARTUP_TIMEOUT
 
 
-@pytest.mark.parametrize("junk", ["", "  ", "abc", "0", "-5", "nan"])
+@pytest.mark.parametrize("junk", ["", "  ", "abc", "0", "-5", "nan", "inf", "1e900"])
 def test_unparsable_or_nonpositive_env_falls_back_to_default(monkeypatch, junk):
     # A junk or non-positive env must NOT silently disable the wait (a 0s timeout
     # would kill every cold-starting Chrome instantly).

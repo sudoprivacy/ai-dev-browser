@@ -20,6 +20,7 @@ import aiohttp
 from ai_dev_browser.core._transport import CDPConnection, MAX_SIZE
 from ai_dev_browser.core.browser import _with_lang_arg
 from ai_dev_browser.core.chrome import launch_chrome
+from ai_dev_browser.core.config import resolve_startup_timeout
 from ai_dev_browser.core.connection import BrowserClient
 from .cdp import CDP
 
@@ -111,6 +112,7 @@ class ChromePipe:
         self.close_code = None
         self.root = CDP(self)
         self.client = _Client(self)
+        self._starting = True
 
     @classmethod
     async def start(
@@ -155,19 +157,24 @@ class ChromePipe:
             raise
         pipe = cls(process, reader, writer)
         try:
-            await pipe.client.connection.connect()
-            created = await pipe.root.call(
-                "Target.createTarget", {"url": "about:blank"}
-            )
-            await pipe.client.update_targets()
-            target = created["targetId"]
-            if target not in {str(tab.target_id) for tab in pipe.client.tabs}:
-                raise ConnectionError("No managed Chrome target")
-            pipe.client._automation_target_id = target
+            await asyncio.wait_for(pipe._initialize(), resolve_startup_timeout())
+            pipe._starting = False
             return pipe
         except BaseException:
             await pipe.stop()
             raise
+
+    async def _initialize(self):
+        # One deadline covers the first handshake and a usable blank page.
+        await self.client.connection.connect()
+        created = await self.root.call(
+            "Target.createTarget", {"url": "about:blank"}, timeout=None
+        )
+        await self.client.update_targets()
+        target = created["targetId"]
+        if target not in {str(tab.target_id) for tab in self.client.tabs}:
+            raise ConnectionError("No managed Chrome target")
+        self.client._automation_target_id = target
 
     def identity(self):
         return {"session_id": secrets.token_hex(16), "pid": self.process.pid}
@@ -177,7 +184,9 @@ class ChromePipe:
 
     async def attach(self, target):
         if target is None:
-            result = await self.root.call("Target.attachToBrowserTarget")
+            # Reconnects keep the ordinary CDP command timeout.
+            options = {"timeout": None} if self._starting else {}
+            result = await self.root.call("Target.attachToBrowserTarget", **options)
         else:
             result = await self.root.call(
                 "Target.attachToTarget", {"targetId": target, "flatten": True}
