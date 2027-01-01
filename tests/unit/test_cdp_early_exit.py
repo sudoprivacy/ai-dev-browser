@@ -1,5 +1,7 @@
 """Retain an actual launch exit reason without inventing permission failures."""
 
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -28,3 +30,24 @@ def test_early_exit_preserves_process_and_code_without_retry(
     assert str(exit_code) in result["error"]
     assert "Insufficient permissions" not in result["error"]
     assert len(launches) == 1
+
+
+def test_early_exit_reads_owned_stderr_before_releasing_pipe(monkeypatch, tmp_path):
+    import tempfile
+
+    with subprocess.Popen(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "import sys; sys.exit('original startup diagnostic')",
+        ],
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as child:
+        monkeypatch.setattr(tempfile, "mkdtemp", lambda **_options: str(tmp_path))
+        monkeypatch.setattr(browser, "launch_chrome", lambda **_: child)
+        monkeypatch.setattr(browser, "is_port_in_use", lambda **_: False)
+        result = browser.browser_start(port=31977, headless=True, temp=True)
+        assert "original startup diagnostic" in result["error"]
+        assert result["exit_code"] == 1 and child.stderr.closed

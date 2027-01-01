@@ -12,12 +12,83 @@ import sys
 import time
 
 import pytest
+from aiohttp import web
 
+from ai_dev_browser.core import browser
+from ai_dev_browser.core.connection import connect_browser, get_active_tab
+from ai_dev_browser.core.download import download_link
 from ai_dev_browser.core.ext_bridge import ensure_bridge_running, shutdown_bridge
 from ai_dev_browser.core.process import get_pid_on_port, no_console_options
+from tests.integration.test_worker_authorization_live import serve
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+async def test_real_chrome_download_then_stop_releases_default_stderr(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(browser._session, "_DIR", tmp_path / "sessions")
+    payload = b"original browser download"
+    downloads = []
+
+    async def page(_request):
+        return web.Response(
+            text='<a href="/receipt">Retrieve receipt</a>', content_type="text/html"
+        )
+
+    async def receipt(request):
+        downloads.append(request.method)
+        return web.Response(
+            body=payload,
+            headers={"Content-Disposition": 'attachment; filename="receipt.txt"'},
+        )
+
+    site = web.Application()
+    site.add_routes([web.get("/", page), web.get("/receipt", receipt)])
+    runner, url = await serve(site)
+    spawned = []
+    launch = browser.launch_chrome
+
+    def capture_process(**options):
+        child = launch(**options)
+        spawned.append(child)
+        return child
+
+    monkeypatch.setattr(browser, "launch_chrome", capture_process)
+    try:
+        original = await asyncio.to_thread(
+            browser.browser_start,
+            chrome_path=os.environ.get("AI_DEV_BROWSER_CHROME"),
+            temp=True,
+            headless=True,
+            reuse="none",
+            stealth=False,
+            match_proxy=False,
+            extra_args=["--no-sandbox"] if sys.platform == "linux" else [],
+        )
+        assert "error" not in original, original
+        child = spawned[-1]
+        try:
+            assert child.pid == original["pid"] and not child.stderr.closed
+            client = await connect_browser(session_id=original["session_id"])
+            async with client:
+                tab = await get_active_tab(client)
+                await tab.get(url + "/")
+                downloaded = await download_link(
+                    tab, "//a", download_dir=str(tmp_path / "downloaded")
+                )
+                assert downloaded["downloaded"], downloaded
+                assert Path(downloaded["path"]).read_bytes() == payload
+                assert downloads == ["GET"] and not child.stderr.closed
+        finally:
+            stopped = await asyncio.to_thread(
+                browser.browser_stop, session_id=original["session_id"]
+            )
+        assert stopped["stopped"] and child.poll() is not None
+        assert child.stderr.closed
+    finally:
+        await runner.cleanup()
 
 
 def test_detached_venv_worker_survives_caller_without_console(tmp_path):

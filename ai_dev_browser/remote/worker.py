@@ -1684,19 +1684,36 @@ class Worker:
             await self._stop_browser()
         self.profile_lease.close()
 
+    def _upload_context(self) -> tuple[BrowserSession, BrowserFiles]:
+        if (
+            self.personal_reference is not None
+            or self.session is None
+            or self.session.files is not self.files
+        ):
+            raise ControlError("browser_file_transfer_not_supported")
+        return self.session, self.files
+
     async def receive_file(
-        self, controller, epoch, target_epoch, name, data, *, before_effect=None
+        self,
+        controller,
+        epoch,
+        target_epoch,
+        name,
+        data,
+        *,
+        before_effect=None,
+        upload_context: tuple[BrowserSession, BrowserFiles] | None = None,
     ):
         self.require_host_assertion(before_effect)
+        expected_session, expected_store = (
+            self._upload_context() if upload_context is None else upload_context
+        )
 
         async def receive():
-            if (
-                self.personal_reference is not None
-                or self.session is None
-                or self.session.files is not self.files
-            ):
+            session, store = self._upload_context()
+            if session is not expected_session or store is not expected_store:
                 raise ControlError("browser_file_transfer_not_supported")
-            return self.files.receive(name, data)
+            return store.receive(name, data)
 
         received = await self.control.run(
             controller, epoch, target_epoch, receive, before_effect=before_effect
@@ -2124,11 +2141,13 @@ def application(
             request, {"kind": "receive-file", "name": name}
         )
         epoch, target_epoch = worker.epochs(context)
+        upload_context = worker._upload_context()
+        _, store = upload_context
         payload = bytearray()
         async for chunk in request.content.iter_chunked(64 * 1024):
             await check_effect_authorization(before_effect)
             payload.extend(chunk)
-            if len(payload) > worker.files.max_file_bytes:
+            if len(payload) > store.max_file_bytes:
                 raise ControlError("browser_files_too_large")
         uploaded = await worker.receive_file(
             context["controller"],
@@ -2137,6 +2156,7 @@ def application(
             name,
             bytes(payload),
             before_effect=before_effect,
+            upload_context=upload_context,
         )
         return web.json_response({"file": uploaded})
 
