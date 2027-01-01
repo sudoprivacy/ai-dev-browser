@@ -13,6 +13,7 @@ from ._element import Element
 from ._ref import node_id_of, parse_ref
 from ._tab import Tab
 from .errors import SessionError
+from .keyboard import _char_key_spec, _dispatch_key, _resolve_key, _unknown_key
 from .snapshot import _get_snapshot
 
 logger = logging.getLogger(__name__)
@@ -709,101 +710,15 @@ async def focus_by_ref(
         return {"focused": False, "error": str(e)}
 
 
-# Keyboard keys — real CDP key events carrying the fields heavy / legacy
-# frameworks actually read. `type_by_ref` types via `Input.insertText` (an
-# IME-style commit): it lands text reliably but dispatches NO key events, so
-# "press Enter to submit" has no path. A naive `Input.dispatchKeyEvent(Enter)`
-# also commonly fails on ERP-grade UIs: they gate Enter on `event.keyCode === 13`
-# (which only exists when `windowsVirtualKeyCode` is set) and some listen on
-# `keypress` (which only fires when the key carries `text`). Each spec sets both
-# plus the DOM `key`/`code`, so the event is indistinguishable from a real press.
-#
-#   name -> (dom key, dom code, virtual key code, text | None)
-_KEY_SPECS: dict[str, tuple[str, str, int, str | None]] = {
-    "enter": ("Enter", "Enter", 13, "\r"),
-    "tab": ("Tab", "Tab", 9, None),
-    "escape": ("Escape", "Escape", 27, None),
-    "backspace": ("Backspace", "Backspace", 8, None),
-    "delete": ("Delete", "Delete", 46, None),
-    "space": (" ", "Space", 32, " "),
-    "arrowup": ("ArrowUp", "ArrowUp", 38, None),
-    "arrowdown": ("ArrowDown", "ArrowDown", 40, None),
-    "arrowleft": ("ArrowLeft", "ArrowLeft", 37, None),
-    "arrowright": ("ArrowRight", "ArrowRight", 39, None),
-    "home": ("Home", "Home", 36, None),
-    "end": ("End", "End", 35, None),
-    "pageup": ("PageUp", "PageUp", 33, None),
-    "pagedown": ("PageDown", "PageDown", 34, None),
-}
-
-# Aliases the LLM is likely to pass for the same key.
-_KEY_ALIASES = {
-    "esc": "escape",
-    "del": "delete",
-    "return": "enter",
-    "up": "arrowup",
-    "down": "arrowdown",
-    "left": "arrowleft",
-    "right": "arrowright",
-}
-
-
-def _resolve_key(name: str) -> tuple[str, str, int, str | None] | None:
-    norm = name.strip().lower().replace("_", "").replace("-", "").replace(" ", "")
-    norm = _KEY_ALIASES.get(norm, norm)
-    return _KEY_SPECS.get(norm)
-
-
-async def _dispatch_key(
-    tab: Tab,
-    dom_key: str,
-    code: str,
-    vkey: int,
-    modifiers: int = 0,
-    text: str | None = None,
-) -> None:
-    """The one key-dispatch path: send a real keyDown + keyUp via CDP.
-
-    Both `press_key` and `type_by_ref`'s select-all/backspace clear route
-    through here so the event shape can't drift between them — in particular
-    `windowsVirtualKeyCode` is always set, so `event.keyCode` is populated
-    (legacy frameworks gate on it). `text` on the keyDown is what makes Blink
-    also fire `keypress` (and, in an editable, `beforeinput`/`input`); it is
-    None for non-text keys and keyUp never carries it.
-    """
-    await tab.send(
-        cdp_input.dispatch_key_event(
-            "keyDown",
-            key=dom_key,
-            code=code,
-            windows_virtual_key_code=vkey,
-            native_virtual_key_code=vkey,
-            modifiers=modifiers,
-            text=text,
-            unmodified_text=text,
-        )
-    )
-    await tab.send(
-        cdp_input.dispatch_key_event(
-            "keyUp",
-            key=dom_key,
-            code=code,
-            windows_virtual_key_code=vkey,
-            native_virtual_key_code=vkey,
-            modifiers=modifiers,
-        )
-    )
-
-
 async def press_key(
     tab: Tab,
     key: str,
     ref: str | None = None,
     modifiers: int = 0,
 ) -> dict:
-    """Use when: text is already in a field (via `type_by_ref` /
-    `type_by_text`) and you need to *submit* or navigate with a real key —
-    most often **Enter** to fire a search / form, or Tab / Escape / arrows.
+    """Use when: the page needs one real key press, such as Enter to submit,
+    Tab to change focus, or a single printable shortcut. For entering a text
+    value, prefer `type_by_ref` or `type_by_text`.
 
     Sends a genuine CDP key event (isTrusted=true) to the focused element
     with the `keyCode` and `keypress` that heavy / legacy frameworks (ERP,
@@ -821,7 +736,7 @@ async def press_key(
 
     Args:
         tab: Tab instance
-        key: Key name — Enter, Tab, Escape, Backspace, Delete, Space,
+        key: A printable US keyboard character (including a literal space), or key name — Enter, Tab, Escape, Backspace, Delete, Space,
             ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown
             (case-insensitive; aliases: esc, del, return, up/down/left/right)
         ref: Optional element ref to focus before pressing
@@ -838,14 +753,10 @@ async def press_key(
         re-run `page_discover` / `find_by_*`. (An unknown key name comes back
         inline with the supported list.)
     """
-    spec = _resolve_key(key)
-    if spec is None:
-        return {
-            "pressed": False,
-            "reason": f"unknown key {key!r}; supported: "
-            + ", ".join(sorted(_KEY_SPECS)),
-        }
-    dom_key, code, vkey, text = spec
+    resolved = _resolve_key(key, modifiers or 0)
+    if resolved is None:
+        return {"pressed": False, "reason": _unknown_key(key)}
+    (dom_key, code, vkey, text), flags = resolved
 
     if ref is not None:
         _, _, node_id = parse_ref(ref)
@@ -856,25 +767,8 @@ async def press_key(
         except Exception as e:
             return {"pressed": False, "reason": f"could not focus {ref!r}: {e}"}
 
-    await _dispatch_key(tab, dom_key, code, vkey, modifiers=modifiers or 0, text=text)
+    await _dispatch_key(tab, dom_key, code, vkey, modifiers=flags, text=text)
     return {"pressed": True, "key": dom_key, "ref": ref}
-
-
-def _char_key_spec(ch: str) -> tuple[str, str, int]:
-    """(domKey, code, windowsVirtualKeyCode) for a printable char.
-
-    Populates `event.code` (e.g. "Digit5", "KeyA") and `event.keyCode` (0x30-39
-    for digits, 0x41-5A for letters) that some fields gate on — a digit code box
-    (Google `#idvPin`) can ignore a keydown whose keyCode is 0. Falls back to
-    ('', 0) for other chars; the char's `text` still drives keypress/input."""
-    if ch in "0123456789":
-        return (ch, "Digit" + ch, 0x30 + int(ch))
-    o = ord(ch)
-    if 65 <= o <= 90:  # A-Z
-        return (ch, "Key" + ch, o)
-    if 97 <= o <= 122:  # a-z
-        return (ch, "Key" + ch.upper(), o - 32)  # keyCode is the uppercase VK
-    return (ch, "", 0)
 
 
 async def _type_keystrokes(tab: Tab, text: str) -> None:

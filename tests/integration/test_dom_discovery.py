@@ -19,6 +19,7 @@ grid). Tests pin:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import os
@@ -136,6 +137,103 @@ async def test_page_discover_is_read_only(tab):
         return_by_value=True,
     )
     assert int(leftover or 0) == 0, "page_discover left a marker attribute behind"
+
+
+async def _file_input(tab):
+    await tab.evaluate(
+        """document.body.insertAdjacentHTML(
+            'beforeend', '<input id="owned-file-input" type="file">'
+        )"""
+    )
+    element = await tab.query_selector("#owned-file-input")
+    assert element is not None
+    return element
+
+
+async def test_retained_original_input_distinguishes_disable_from_replacement(tab):
+    from ai_dev_browser.cdp import heap_profiler
+
+    element = await _file_input(tab)
+    async with element.retain() as original:
+        assert await original.is_connected() is True
+        await tab.evaluate(
+            "document.querySelector('#owned-file-input').disabled = true"
+        )
+        assert await original.is_connected() is True
+        await tab.evaluate(
+            """(() => {
+                const node = document.querySelector('#owned-file-input');
+                node.replaceWith(node.cloneNode());
+            })()"""
+        )
+        await tab.send(heap_profiler.collect_garbage())
+        assert await original.is_connected() is False
+        replacement = await tab.query_selector("#owned-file-input")
+        assert replacement.backend_node_id != element.backend_node_id
+        async with replacement.retain() as current:
+            assert await current.is_connected() is True
+
+
+async def test_retained_input_reports_destroyed_context_after_navigation(tab):
+    from ai_dev_browser.core.errors import RetainedElementError
+
+    element = await _file_input(tab)
+    async with element.retain() as original:
+        assert await original.is_connected()
+        await page_goto(
+            tab, "data:text/html,%3Cinput%20id=owned-file-input%20type=file%3E"
+        )
+        assert await tab.query_selector("#owned-file-input") is not None
+        with pytest.raises(RetainedElementError) as caught:
+            await original.is_connected()
+        assert caught.value.error_code == "element_context_destroyed"
+
+
+async def test_retained_input_reports_connection_loss_without_reconnecting(tab):
+    from ai_dev_browser.core.errors import RetainedElementError
+
+    element = await _file_input(tab)
+    async with element.retain() as original:
+        assert await original.is_connected()
+        await tab.close()
+        with pytest.raises(RetainedElementError) as caught:
+            await original.is_connected()
+        assert caught.value.error_code == "element_connection_lost"
+    assert tab.closed
+
+
+async def test_cancelled_original_input_scope_releases_actual_chrome_handle(tab):
+    from ai_dev_browser.cdp import runtime
+    from ai_dev_browser.core._transport import ProtocolException
+
+    element = await _file_input(tab)
+    entered = asyncio.get_running_loop().create_future()
+
+    async def retained():
+        async with element.retain() as original:
+            assert await original.is_connected()
+            entered.set_result(original._object_id)
+            await asyncio.Future()
+
+    task = asyncio.create_task(retained())
+    try:
+        object_id = await asyncio.wait_for(entered, 3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        with pytest.raises(ProtocolException, match="object"):
+            await tab.send(
+                runtime.call_function_on(
+                    "function() { return this.isConnected }",
+                    object_id=object_id,
+                    return_by_value=True,
+                )
+            )
+        assert await element.apply("(node) => node.isConnected") is True
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_click_row_by_text_hits_the_right_row_not_adjacent(tab):

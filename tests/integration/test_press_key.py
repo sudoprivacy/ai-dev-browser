@@ -119,6 +119,167 @@ async def _box_ref(tab) -> str:
     return hit["ref"]
 
 
+async def _observe_key_phases(tab):
+    await _focus_box(tab)
+    await tab.evaluate(
+        """(() => {
+            window.phases = [];
+            for (const type of ['keydown','keyup']) document.querySelector('#q')
+                .addEventListener(type, e => phases.push(
+                    [type,e.key,e.code,e.keyCode,e.isTrusted]));
+        })()"""
+    )
+
+
+async def test_real_printable_key_preserves_literal_space_and_rejects_unknown(tab):
+    await _observe_key_phases(tab)
+    for submitted in ("q", " ", "W", "!"):
+        result = await press_key(tab, submitted)
+        assert result["pressed"] and result["key"] == submitted
+    assert (await press_key(tab, "made-up-key"))["pressed"] is False
+    assert await tab.evaluate("document.querySelector('#q').value") == "q W!"
+    expected = [
+        ("q", "KeyQ", 81),
+        (" ", "Space", 32),
+        ("W", "KeyW", 87),
+        ("!", "Digit1", 49),
+    ]
+    assert await tab.evaluate("window.phases") == [
+        [phase, key, code, vk, True]
+        for key, code, vk in expected
+        for phase in ("keydown", "keyup")
+    ]
+
+
+async def test_real_separate_key_phases_and_scoped_release_on_original_tab(tab):
+    from ai_dev_browser.core.keyboard import hold_key, key_down, key_up
+
+    await _observe_key_phases(tab)
+    await key_down(tab, "q")
+    assert await tab.evaluate("window.phases") == [["keydown", "q", "KeyQ", 81, True]]
+    await key_up(tab, "q")
+    assert await tab.evaluate("window.phases") == [
+        ["keydown", "q", "KeyQ", 81, True],
+        ["keyup", "q", "KeyQ", 81, True],
+    ]
+    with pytest.raises(RuntimeError, match="original application error"):
+        async with hold_key(tab, " "):
+            assert (await tab.evaluate("window.phases"))[-1] == [
+                "keydown",
+                " ",
+                "Space",
+                32,
+                True,
+            ]
+            raise RuntimeError("original application error")
+    assert (await tab.evaluate("window.phases"))[-1] == [
+        "keyup",
+        " ",
+        "Space",
+        32,
+        True,
+    ]
+    assert await tab.evaluate("document.querySelector('#q').value") == "q "
+
+
+async def test_cancelled_held_key_is_released_once(tab):
+    import asyncio
+
+    from ai_dev_browser.core.keyboard import hold_key
+
+    await _observe_key_phases(tab)
+    pressed = asyncio.Event()
+
+    async def waiting_for_application():
+        async with hold_key(tab, "x"):
+            pressed.set()
+            await asyncio.Future()
+
+    operation = asyncio.create_task(waiting_for_application())
+    try:
+        await asyncio.wait_for(pressed.wait(), 3)
+        assert await tab.evaluate("window.phases") == [
+            ["keydown", "x", "KeyX", 88, True]
+        ]
+        operation.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await operation
+        assert await tab.evaluate("window.phases") == [
+            ["keydown", "x", "KeyX", 88, True],
+            ["keyup", "x", "KeyX", 88, True],
+        ]
+    finally:
+        if not operation.done():
+            operation.cancel()
+        await asyncio.gather(operation, return_exceptions=True)
+
+
+async def test_held_key_releases_to_original_target_after_switching_tabs(tab):
+    from ai_dev_browser.core.keyboard import hold_key
+
+    await _observe_key_phases(tab)
+    original_url = await tab.evaluate("location.href")
+    async with hold_key(tab, "q"):
+        other = await tab.get(original_url, tab_new=True)
+        assert other.target_id != tab.target_id
+        await _observe_key_phases(other)
+        assert (await press_key(other, "w"))["pressed"]
+
+    assert await tab.evaluate("window.phases") == [
+        ["keydown", "q", "KeyQ", 81, True],
+        ["keyup", "q", "KeyQ", 81, True],
+    ]
+    assert await other.evaluate("window.phases") == [
+        ["keydown", "w", "KeyW", 87, True],
+        ["keyup", "w", "KeyW", 87, True],
+    ]
+
+
+async def test_cancel_while_keydown_receipt_is_delayed_releases_once(tab, monkeypatch):
+    import asyncio
+
+    from ai_dev_browser.core._tab import _resume_command
+    from ai_dev_browser.core.keyboard import hold_key
+
+    await _observe_key_phases(tab)
+    sent, allow_receipt = asyncio.Event(), asyncio.Event()
+    send = tab.send
+
+    async def delayed(command, *args, **kwargs):
+        original = next(command)
+        result = await send(_resume_command(original, command), *args, **kwargs)
+        if (original.get("params") or {}).get("type") == "keyDown":
+            sent.set()
+            await allow_receipt.wait()
+        return result
+
+    monkeypatch.setattr(tab, "send", delayed)
+
+    async def hold():
+        async with hold_key(tab, "q"):
+            pytest.fail("cancelled hold should not enter the body")
+
+    task = asyncio.create_task(hold())
+    try:
+        await asyncio.wait_for(sent.wait(), 3)
+        task.cancel()
+        assert await tab.evaluate("window.phases") == [
+            ["keydown", "q", "KeyQ", 81, True]
+        ]
+        allow_receipt.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await tab.evaluate("window.phases") == [
+            ["keydown", "q", "KeyQ", 81, True],
+            ["keyup", "q", "KeyQ", 81, True],
+        ]
+    finally:
+        allow_receipt.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_press_key_enter_fires_real_keycode_and_submits(tab):
     """press_key('Enter') on the focused box must deliver keyCode 13 + a
     keypress, so an ERP-style `keyCode === 13` handler fires — the whole

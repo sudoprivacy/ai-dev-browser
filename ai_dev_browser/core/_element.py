@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import logging
 import typing
+from contextlib import asynccontextmanager
+from uuid import uuid4
 
 from ai_dev_browser.cdp import dom, input_ as cdp_input, overlay, page, runtime
 
 from ._js import unwrap
+from ._scope import settle
+from ._transport import ProtocolException
+from .errors import RetainedElementError
 
 if typing.TYPE_CHECKING:
     from ._tab import Tab
@@ -102,6 +107,135 @@ def create(node: dom.Node, tab: Tab, tree: dom.Node | None = None) -> Element:
     return Element(node, tab, tree)
 
 
+async def _apply_to_object(
+    send, object_id, js_function, *, return_by_value, await_promise, user_gesture
+):
+    remote_object, exception_details = await send(
+        runtime.call_function_on(
+            js_function,
+            object_id=object_id,
+            arguments=[runtime.CallArgument(object_id=object_id)],
+            return_by_value=True,
+            user_gesture=user_gesture,
+            await_promise=True if await_promise else None,
+        )
+    )
+    if not return_by_value and exception_details is None:
+        return remote_object
+    return unwrap(remote_object, exception_details, expression=js_function)
+
+
+class RetainedElement:
+    """A single original DOM object's lifetime within its page and connection."""
+
+    def __init__(self, tab: Tab):
+        self._tab = tab
+        self._target_id = tab.target.target_id
+        self._connection = tab._connection
+        self._socket = self._connection._websocket
+        self._group = "adb-element-" + uuid4().hex
+        self._object_id: runtime.RemoteObjectId | None = None
+        self._closed = False
+
+    def _same_connection(self) -> bool:
+        return (
+            self._tab.target.target_id == self._target_id
+            and self._tab._connection is self._connection
+            and self._connection._websocket is self._socket
+            and not self._connection.closed
+        )
+
+    def _require_connection(self) -> None:
+        if not self._same_connection():
+            raise RetainedElementError(
+                "Original element connection is no longer available",
+                "element_connection_lost",
+            )
+
+    async def _send_original(self, command, *, timeout: float | None = None):
+        self._require_connection()
+        try:
+            result = await self._connection.send(
+                command, _is_update=True, timeout=timeout, reconnect=False
+            )
+        except ProtocolException as error:
+            self._require_connection()
+            if (
+                self._object_id
+                and error.code == -32000
+                and error.message
+                in {
+                    "Cannot find context with specified id",
+                    "Execution context was destroyed.",
+                    "Could not find object with given id",
+                    "Cannot find object with given id",
+                }
+            ):
+                raise RetainedElementError(
+                    "Original JavaScript context is no longer available",
+                    "element_context_destroyed",
+                ) from error
+            raise
+        self._require_connection()
+        return result
+
+    async def _resolve(self, backend_node_id: dom.BackendNodeId) -> None:
+        remote = await settle(
+            self._send_original(
+                dom.resolve_node(
+                    backend_node_id=backend_node_id, object_group=self._group
+                )
+            )
+        )
+        self._object_id = remote.object_id
+        if not self._object_id:
+            raise RetainedElementError(
+                "Original node has no JavaScript object", "element_context_destroyed"
+            )
+
+    async def apply(
+        self,
+        js_function: str,
+        *,
+        await_promise: bool = False,
+        timeout: float | None = None,
+    ):
+        """Run against the original object, even after it is removed from the DOM."""
+        if self._closed:
+            raise RetainedElementError(
+                "Original element scope has ended", "element_handle_closed"
+            )
+
+        async def send(command):
+            return await self._send_original(command, timeout=timeout)
+
+        return await settle(
+            _apply_to_object(
+                send,
+                self._object_id,
+                js_function,
+                return_by_value=True,
+                await_promise=await_promise,
+                user_gesture=False,
+            )
+        )
+
+    async def is_connected(self) -> bool:
+        """True while the original node is in a document, including disabled nodes."""
+        result = await self.apply("(node) => node.isConnected")
+        if type(result) is not bool:
+            raise RetainedElementError(
+                "Original node did not report whether it is connected",
+                "element_context_destroyed",
+            )
+        return result
+
+    async def _close(self) -> None:
+        self._closed = True
+        if self._same_connection():
+            await settle(self._send_original(runtime.release_object_group(self._group)))
+
+
 class Element:
     """Wraps a CDP DOM node with convenience methods.
 
@@ -182,6 +316,29 @@ class Element:
         )
         return self._remote_object
 
+    @asynccontextmanager
+    async def retain(self) -> typing.AsyncIterator[RetainedElement]:
+        """Keep this exact node alive across actions until the scope exits."""
+        await self._tab._ensure_connected()
+        retained = RetainedElement(self._tab)
+        failed = False
+        try:
+            await retained._resolve(self.backend_node_id)
+            yield retained
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            try:
+                await retained._close()
+            except Exception as error:
+                if not failed:
+                    raise
+                logger.warning(
+                    "Original element cleanup could not be confirmed (%s)",
+                    type(error).__name__,
+                )
+
     async def apply(
         self,
         js_function: str,
@@ -202,22 +359,15 @@ class Element:
                 `Tab.evaluate` — both run page-side JS, so both report a
                 page-side throw the same way.
         """
-        await self._resolve()
-        remote_object, exception_details = await self._tab.send(
-            runtime.call_function_on(
-                js_function,
-                object_id=self._remote_object.object_id,
-                arguments=[
-                    runtime.CallArgument(object_id=self._remote_object.object_id)
-                ],
-                return_by_value=True,
-                user_gesture=True,
-                await_promise=True if await_promise else None,
-            )
+        original = await self._resolve()
+        return await _apply_to_object(
+            self._tab.send,
+            original.object_id,
+            js_function,
+            return_by_value=return_by_value,
+            await_promise=await_promise,
+            user_gesture=True,
         )
-        if not return_by_value and exception_details is None:
-            return remote_object
-        return unwrap(remote_object, exception_details, expression=js_function)
 
     async def click(self):
         """Click element via JS el.click()."""

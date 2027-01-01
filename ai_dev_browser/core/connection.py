@@ -11,18 +11,26 @@ import logging
 import os
 import pickle
 import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from ai_dev_browser.cdp import (
     browser as cdp_browser,
+)
+from ai_dev_browser.cdp import (
     network as cdp_network,
+)
+from ai_dev_browser.cdp import (
     storage,
+)
+from ai_dev_browser.cdp import (
     target as cdp_target,
 )
 
+from ._scope import settle
 from ._tab import Tab
 from ._transport import CDPConnection
-
 from .config import (
     DEFAULT_DEBUG_HOST,
     DEFAULT_DEBUG_PORT,
@@ -312,26 +320,102 @@ class BrowserClient:
         # Fallback: return last tab
         return self.targets[-1] if self.targets else None
 
+    def _add_tab(self, info: cdp_target.TargetInfo) -> Tab:
+        url = f"ws://{self.host}:{self.port}/devtools/page/{info.target_id}{self._session_query}"
+        tab = Tab(url, target=info, browser=self)
+        self.targets.append(tab)
+        return tab
+
+    @asynccontextmanager
+    async def isolated_tab(
+        self, url: str = "about:blank", *, new_window: bool = True
+    ) -> AsyncIterator[Tab]:
+        """Create a fresh Chrome context and yield its exact initial tab.
+
+        The scope owns a separate browser connection so Chrome can dispose of
+        the context if creation loses its receipt or the connection drops.
+        The caller's existing connection and pages are preserved.
+        Wait for the initial document or application state before using it
+        when a URL is supplied. Chrome can report the target during navigation.
+        """
+        if (
+            self.transport == "extension"
+            or not self.connection
+            or self.connection.closed
+        ):
+            raise ValueError(
+                "isolated_tab requires an existing direct Chrome connection"
+            )
+        owner = CDPConnection(self.connection.websocket_url)
+        context_id = None
+        socket = None
+        failed = False
+        try:
+            await settle(owner.connect())
+            socket = owner._websocket
+
+            async def create_context():
+                nonlocal context_id
+                context_id = await owner.send(
+                    cdp_target.create_browser_context(dispose_on_detach=True)
+                )
+
+            await settle(create_context())
+            target_id = await settle(
+                owner.send(
+                    cdp_target.create_target(
+                        url, browser_context_id=context_id, new_window=new_window
+                    )
+                )
+            )
+            info = await settle(owner.send(cdp_target.get_target_info(target_id)))
+            if (
+                info.target_id != target_id
+                or info.browser_context_id != context_id
+                or info.type_ != "page"
+            ):
+                raise RuntimeError("Chrome did not confirm the isolated page target")
+            tab = next((t for t in self.targets if t.target_id == target_id), None)
+            yield self._add_tab(info) if tab is None else tab
+        except BaseException:
+            failed = True
+            raise
+        finally:
+
+            async def dispose():
+                try:
+                    if (
+                        context_id is not None
+                        and owner._websocket is socket
+                        and not owner.closed
+                    ):
+                        await owner.send(cdp_target.dispose_browser_context(context_id))
+                finally:
+                    await owner.disconnect()
+                    if context_id is not None:
+                        for tab in tuple(self.targets):
+                            if tab.target.browser_context_id == context_id:
+                                self.targets.remove(tab)
+                                await tab.close()
+
+            try:
+                await settle(dispose())
+            except Exception:
+                if not failed:
+                    raise
+                logger.warning("Could not confirm disposal of the isolated context")
+
     async def update_targets(self):
         """Sync target list with Chrome."""
         result = await self.connection.send(cdp_target.get_targets())
         # result is list[TargetInfo]
         target_infos = result if isinstance(result, list) else [result]
-        existing_ids = {t._target.target_id for t in self.targets}
-
+        existing = {t.target_id: t for t in self.targets}
         for info in target_infos:
-            tid = info.target_id
-            if tid in existing_ids:
-                # Update existing target info
-                for t in self.targets:
-                    if t._target.target_id == tid:
-                        t._target = info
-                        break
+            if info.target_id in existing:
+                existing[info.target_id]._target = info
             else:
-                # Create new Tab for this target
-                ws = f"ws://{self.host}:{self.port}/devtools/page/{tid}{self._session_query}"
-                tab = Tab(ws, target=info, browser=self)
-                self.targets.append(tab)
+                self._add_tab(info)
 
         # Remove targets that no longer exist (and close their WebSockets)
         current_ids = {info.target_id for info in target_infos}
@@ -600,8 +684,8 @@ async def get_active_tab(
     async def ownership_missing(target_id=None):
         if browser.transport != "extension":
             return
-        from .cdp import _get_cdp_command
         from ._transport import OwnershipProtocolError
+        from .cdp import _get_cdp_command
 
         if target_id:
             # The extension knows whether the original target closed, was
@@ -683,8 +767,8 @@ async def _require_extension_page(browser: BrowserClient, target_id: str | None)
     """Check the selected identity without creating or adopting a page."""
     if target_id and target_id in {str(tab.target_id) for tab in browser.tabs}:
         return
-    from .cdp import _get_cdp_command
     from ._transport import OwnershipProtocolError
+    from .cdp import _get_cdp_command
 
     if target_id:
         # Preserve Chrome's authoritative revoked/replaced/closed distinction.
