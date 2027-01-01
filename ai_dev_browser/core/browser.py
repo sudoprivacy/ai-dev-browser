@@ -1624,6 +1624,7 @@ def _graceful_stop(port: int, pid: int, timeout: float = 5.0) -> dict:
     except Exception:
         sent = False
 
+    method = "force"
     if sent:
         # Wait for process to exit
         elapsed = 0.0
@@ -1633,19 +1634,22 @@ def _graceful_stop(port: int, pid: int, timeout: float = 5.0) -> dict:
             if not is_port_in_use(port=port) and (
                 not process_identity or not _session.same_process(process_identity)
             ):
-                _cleanup_temp_profile(port)
-                registry.unregister_instance(port)
-                return {"port": port, "pid": pid, "method": "graceful"}
+                method = "graceful"
+                break
             time.sleep(poll_interval)
             elapsed += poll_interval
 
-    # Graceful failed or timed out — force kill
-    collect_child(pid)
-    if process_identity and _session.same_process(process_identity):
-        _kill_process_tree(pid)
+    if method == "force":
+        collect_child(pid)
+        if process_identity and _session.same_process(process_identity):
+            _kill_process_tree(pid)
+
+    # Chrome can exit between the last poll and the port/identity checks.
+    # Only a retained, exited child releases its stderr pipe here.
+    collect_child(pid, timeout=0.5)
     _cleanup_temp_profile(port)
     registry.unregister_instance(port)
-    return {"port": port, "pid": pid, "method": "force"}
+    return {"port": port, "pid": pid, "method": method}
 
 
 def browser_stop(
