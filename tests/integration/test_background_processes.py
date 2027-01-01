@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from pathlib import Path
 import socket
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 from aiohttp import web
@@ -18,11 +18,47 @@ from ai_dev_browser.core import browser
 from ai_dev_browser.core.connection import connect_browser, get_active_tab
 from ai_dev_browser.core.download import download_link
 from ai_dev_browser.core.ext_bridge import ensure_bridge_running, shutdown_bridge
-from ai_dev_browser.core.process import get_pid_on_port, no_console_options
+from ai_dev_browser.core.process import (
+    collect_child,
+    get_pid_on_port,
+    no_console_options,
+    remember_child,
+)
 from tests.integration.test_worker_authorization_live import serve
 
-
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_graceful_stop_reaps_child_that_exits_during_port_check(monkeypatch):
+    async def close_sent(**_options):
+        return True
+
+    monkeypatch.setattr(browser, "graceful_close_browser", close_sent)
+    monkeypatch.setattr(browser, "_cleanup_temp_profile", lambda _port: None)
+    monkeypatch.setattr(browser.registry, "unregister_instance", lambda _port: None)
+
+    with subprocess.Popen(
+        [sys.executable, "-B", "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as child:
+        remember_child(child)
+
+        def port_released(**_options):
+            # Let the real child exit between the old reap poll and the
+            # shutdown completion check.
+            child.stdin.close()
+            assert child.wait(timeout=5) == 0
+            return False
+
+        monkeypatch.setattr(browser, "is_port_in_use", port_released)
+        try:
+            assert browser._graceful_stop(31977, child.pid)["method"] == "graceful"
+            assert child.returncode == 0 and child.stderr.closed
+        finally:
+            if not child.stdin.closed:
+                child.stdin.close()
+            collect_child(child.pid, timeout=5)
 
 
 async def test_real_chrome_download_then_stop_releases_default_stderr(

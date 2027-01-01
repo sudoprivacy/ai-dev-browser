@@ -1629,9 +1629,12 @@ def _graceful_stop(port: int, pid: int, timeout: float = 5.0) -> dict:
         elapsed = 0.0
         poll_interval = 0.2
         while elapsed < timeout:
-            collect_child(pid)
-            if not is_port_in_use(port=port) and (
-                not process_identity or not _session.same_process(process_identity)
+            if (
+                not is_port_in_use(port=port)
+                and collect_child(pid)
+                and (
+                    not process_identity or not _session.same_process(process_identity)
+                )
             ):
                 _cleanup_temp_profile(port)
                 registry.unregister_instance(port)
@@ -1640,9 +1643,9 @@ def _graceful_stop(port: int, pid: int, timeout: float = 5.0) -> dict:
             elapsed += poll_interval
 
     # Graceful failed or timed out — force kill
-    collect_child(pid)
     if process_identity and _session.same_process(process_identity):
         _kill_process_tree(pid)
+    collect_child(pid)
     _cleanup_temp_profile(port)
     registry.unregister_instance(port)
     return {"port": port, "pid": pid, "method": "force"}
