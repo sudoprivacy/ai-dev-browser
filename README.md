@@ -130,6 +130,14 @@ first and use `async with element.retain() as original:`. Within the scope,
 a document. A destroyed JavaScript context or lost connection raises
 `RetainedElementError` with an `error_code` that describes the condition.
 
+For browser tests, `async with browser.isolated_tab(url) as tab:` creates a
+disposable Chrome context with its own cookies and storage. The
+`core.observation` helpers run a supplied action once and return the matched
+response or new tab. Use `expect_navigation_response` to assert the main
+document's HTTP status after a navigation or reload. Use
+`core.interception.pause_request` to hold one original request during a test
+and continue it unchanged. These are Python SDK helpers.
+
 Because both paths are generated from a single source, parameter
 changes flow to both at once and can't drift. See
 [cli-steering-engineering](https://github.com/sudoprivacy/cli-steering-engineering) for the
