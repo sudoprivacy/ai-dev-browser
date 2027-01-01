@@ -98,16 +98,18 @@ async def test_real_keyboard_select_is_a_distinct_trusted_action(
     tab = owned_select_tab
     page = tmp_path / "keyboard.html"
     page.write_text(
-        """<!doctype html><select id="org"><option value="1">First</option>
+        """<!doctype html><select id="org" size="2"><option value="1" selected>First</option>
         <option value="2">Second</option></select><script>
         window.events = [];
         for (const type of ['input','change']) org.addEventListener(
           type, e => events.push([type,e.target.tagName,org.value,e.isTrusted]));
-        org.focus();
         </script>""",
         encoding="utf-8",
     )
     await tab.get(page.as_uri())
+    # The listbox keeps both choices visible and accepts ArrowDown without
+    # opening an OS-specific popup menu.
+    assert await tab.evaluate("org.focus(); document.activeElement === org")
     assert (await press_key(tab, "ArrowDown"))["pressed"]
     assert await tab.evaluate("window.events") == [
         ["input", "SELECT", "2", True],
