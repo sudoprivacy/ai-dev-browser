@@ -117,6 +117,13 @@ convenient:
 - **CLI**: `python -m ai_dev_browser.tools.<name> [flags]`
 - **Python**: `from ai_dev_browser.core import <name>`
 
+For tests that wait while a real key is held, use
+`async with hold_key(tab, "q"):` from `ai_dev_browser.core.keyboard`.
+The same module exposes `key_down` and `key_up` for explicit phases on a
+selected tab. Use `press_key` for a full press and release, including a single
+printable US keyboard character or a named key. A dispatched key may start
+asynchronous page work. Assert the application result separately.
+
 Because both paths are generated from a single source, parameter
 changes flow to both at once and can't drift. See
 [cli-steering-engineering](https://github.com/sudoprivacy/cli-steering-engineering) for the
