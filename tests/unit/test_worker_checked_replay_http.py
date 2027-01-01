@@ -326,6 +326,48 @@ async def test_stored_only_report_needs_no_replacement_session_or_ready(tmp_path
         assert f.worker.session is None and f.worker.binding is None
 
 
+async def test_close_waits_for_original_accepted_replay_before_releasing_lease(
+    tmp_path,
+):
+    f = await replay_fixture(tmp_path)
+    f.state["hold_effect"] = True
+    worker = f.worker
+    session = worker.session
+    async with running(f) as (http, origin):
+        pending = asyncio.create_task(http.post(origin + "/replay", json=action(f)))
+        await asyncio.wait_for(f.effect_entered.wait(), 3)
+        entry = next(iter(worker.replays.runs.values()))
+        closing = asyncio.create_task(worker.close())
+
+        async def observed():
+            while (
+                not entry.stop_requested
+                and not closing.done()
+                and worker.session is session
+            ):
+                await asyncio.sleep(0)
+
+        try:
+            await asyncio.wait_for(observed(), 3)
+            assert entry.stop_requested
+            assert not closing.done() and worker.session is session
+            assert not worker.profile_lease.file.closed
+        finally:
+            f.effect_release.set()
+            await asyncio.wait_for(closing, 3)
+            async with await pending as response:
+                assert response.status == 409
+                await response.read()
+        assert worker.session is None and worker.profile_lease.file.closed
+        assert entry.task.done() and f.op.submissions == 1
+        assert [kind for kind, _ in f.effects] == [
+            "Runtime.evaluate",
+            "page-close",
+            "browser-close",
+        ]
+        assert f.op.saved["status"] == "cancelled" and f.op.saved["possibleEffect"]
+
+
 async def test_cancellation_waits_for_original_accepted_effect_then_preserves_saved_cancel(
     tmp_path,
 ):

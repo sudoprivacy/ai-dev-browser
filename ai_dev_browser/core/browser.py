@@ -540,8 +540,6 @@ def browser_start(
             **launch_options,
         )
 
-        remember_child(process)
-
         # Establish this process's browser identity before creating its owned page.
         bound = False
         ready_guid = None
@@ -572,7 +570,6 @@ def browser_start(
             # the profile lockfile and blocks the next start — kill the tree so
             # the profile is released, then retry (fresh port) if attempts remain.
             orphan_pid = process.pid
-            _kill_process_tree(orphan_pid)
             last_error = {
                 "error": (
                     f"Chrome started (PID {orphan_pid}) but port {port} not "
@@ -584,6 +581,9 @@ def browser_start(
                 "pid": orphan_pid,
             }
 
+        # Startup alone reads early-exit stderr. Publish the handle to the
+        # collector only after that read, so another launch cannot close it.
+        remember_child(process)
         if bound:
             break
 
@@ -591,6 +591,8 @@ def browser_start(
         # FRESH port (a lingering/stuck port won't repeat) if attempts remain.
         if process.poll() is None:
             _kill_process_tree(process.pid)
+        else:
+            collect_child(process.pid)
         if attempt < max_attempts - 1:
             port = get_available_port(reuse=False, exclude={port}, randomize=True)
             if temp:

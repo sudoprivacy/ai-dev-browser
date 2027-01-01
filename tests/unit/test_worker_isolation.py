@@ -53,3 +53,28 @@ def test_collect_only_owned_child():
         collect_child(child.pid, timeout=10)
         assert child.returncode == 0
         collect_child(child.pid)
+
+
+@pytest.mark.parametrize("collection", ["explicit", "eviction"])
+def test_exited_owned_child_releases_stderr_pipe(collection):
+    with (
+        subprocess.Popen(
+            [sys.executable, "-B", "-c", "import sys; sys.stdin.read()"],
+            stdin=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as child,
+        subprocess.Popen([sys.executable, "-B", "-c", "pass"]) as later,
+    ):
+        remember_child(child)
+        collect_child(child.pid, timeout=0.01)
+        assert child.poll() is None and not child.stderr.closed
+        child.stdin.close()
+        if collection == "explicit":
+            collect_child(child.pid, timeout=10)
+        else:
+            assert child.wait(timeout=10) == 0
+            remember_child(later)
+        try:
+            assert child.returncode == 0 and child.stderr.closed
+        finally:
+            collect_child(later.pid, timeout=10)

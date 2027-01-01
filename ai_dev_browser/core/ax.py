@@ -1351,7 +1351,12 @@ async def select_by_ref(
 ) -> dict:
     """Use when: you're picking an option inside a native `<select>`.
     Prereq: `page_discover()` → find the `<option>`'s ref → pass it here.
-    Returns `{selected, ref}`. Don't use this for custom JS dropdowns
+    Changes an enabled native option once, sends input/change on its select
+    with regular DOM events, and checks that the selection stayed set.
+    Returns `{selected, ref}` and a reason when refused or rolled back.
+    When the site requires trusted keyboard events, focus the select and use
+    `press_key` instead.
+    Don't use this for custom JS dropdowns
     (those aren't `<option>` elements — use `click_by_text` instead).
 
     Args:
@@ -1367,8 +1372,7 @@ async def select_by_ref(
         before repeating an uncertain selection.
     """
     element = await get_element_by_ref(tab, ref)
-    await element.select_option()
-    return {"selected": True, "ref": ref}
+    return {**await element.select_option(), "ref": ref}
 
 
 async def upload_by_ref(

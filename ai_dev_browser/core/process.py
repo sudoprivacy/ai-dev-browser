@@ -25,13 +25,22 @@ _children: dict[int, subprocess.Popen] = {}
 _children_lock = threading.Lock()
 
 
+def _close_child_stderr(child: subprocess.Popen) -> None:
+    if child.stderr is not None:
+        child.stderr.close()
+
+
 def remember_child(child: subprocess.Popen) -> None:
-    """Retain only this interpreter's Chrome handles, never arbitrary PIDs."""
+    """Retain owned Chrome handles after startup has finished reading stderr."""
     with _children_lock:
-        for pid in list(_children):
-            if _children[pid].poll() is not None:
+        for pid, previous in list(_children.items()):
+            if previous.poll() is not None:
                 del _children[pid]
-        _children[child.pid] = child
+                _close_child_stderr(previous)
+        if child.poll() is None:
+            _children[child.pid] = child
+        else:
+            _close_child_stderr(child)
 
 
 def collect_child(pid: int, timeout: float = 0.0) -> None:
@@ -47,6 +56,7 @@ def collect_child(pid: int, timeout: float = 0.0) -> None:
     with _children_lock:
         if _children.get(pid) is child:
             del _children[pid]
+            _close_child_stderr(child)
 
 
 def no_console_options() -> dict:
