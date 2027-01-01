@@ -239,6 +239,7 @@ class CDPConnection:
         *,
         timeout: float | None = None,
         session_id: str | None = None,
+        reconnect: bool = True,
     ) -> Any:
         """Send a CDP command and await the response.
 
@@ -251,8 +252,11 @@ class CDPConnection:
                 (e.g. Runtime.evaluate with await_promise on a long fetch).
             session_id: CDP flat-session id to route the command into (a
                 cross-origin iframe's target). None = the top page session.
+            reconnect: Disable for commands bound to the current socket.
         """
         if self.closed:
+            if not reconnect:
+                raise ProtocolException("Original CDP connection is closed")
             await self.connect()
         if not _is_update:
             await self._register_handlers()
@@ -267,25 +271,24 @@ class CDPConnection:
             raise
         except Exception as e:
             self._pending.pop(tx.id, None)
-            # Connection is broken — force reconnect so next call works
-            logger.debug("WebSocket send failed, forcing reconnect: %s", e)
-            await self._force_reconnect()
+            if reconnect:
+                logger.debug("WebSocket send failed, forcing reconnect: %s", e)
+                await self._force_reconnect()
             raise ProtocolException(f"WebSocket send failed: {e}")
         effective_timeout = timeout if timeout is not None else COMMAND_TIMEOUT
         try:
             return await asyncio.wait_for(tx, timeout=effective_timeout)
-        except asyncio.CancelledError:
-            self._pending.pop(tx.id, None)
-            raise
         except asyncio.TimeoutError:
-            self._pending.pop(tx.id, None)
-            logger.debug("CDP command timed out (%s), forcing reconnect", tx.method)
-            await self._force_reconnect()
+            if reconnect:
+                logger.debug("CDP command timed out (%s), forcing reconnect", tx.method)
+                await self._force_reconnect()
             raise CommandTimeout(
                 f"CDP command timed out after {effective_timeout}s: {tx.method}",
                 method=tx.method,
                 params=tx.params,
             )
+        finally:
+            self._pending.pop(tx.id, None)
 
     async def send_raw(self, method: str, params: dict) -> Any:
         """Send a raw CDP command and return the parsed result.

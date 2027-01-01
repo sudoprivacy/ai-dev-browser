@@ -81,6 +81,33 @@ async def test_private_worker_has_no_debug_listener_or_cross_target_events(tmp_p
         await asyncio.gather(*(w.close() for w in workers))
 
 
+async def test_isolated_context_uses_private_target_channels(tmp_path):
+    worker = PrivateWorker(tmp_path / "profile", "host", "agent")
+    try:
+        worker.bind({"orgId": "org", "userId": "owner", "sessionId": "pipe"})
+        await worker.start({"isHeadless": True, "transport": "cdp"}, "owner")
+        browser = worker.session.browser
+        original = next(
+            t for t in browser.tabs if t.target_id == worker.session.target_id
+        )
+        assert await original.evaluate("window.marker='original'") == "original"
+        async with browser.isolated_tab() as isolated:
+            assert isolated.target_id != original.target_id
+            assert await isolated.evaluate("typeof window.marker") == "undefined"
+            assert await isolated.evaluate("window.marker='isolated'") == "isolated"
+            await browser.update_targets()
+            assert (
+                next(t for t in browser.tabs if t.target_id == isolated.target_id)
+                is isolated
+            )
+            assert await original.evaluate("window.marker") == "original"
+        await browser.update_targets()
+        assert isolated.target_id not in {t.target_id for t in browser.tabs}
+        assert await original.evaluate("window.marker") == "original"
+    finally:
+        await worker.close()
+
+
 async def test_private_worker_rejects_alternate_debugging_and_extension(tmp_path):
     worker = PrivateWorker(
         tmp_path, "host", "agent", chrome_args=["--remote-debugging-port=0"]

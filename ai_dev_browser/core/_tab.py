@@ -65,6 +65,7 @@ def _viewport_command(width, height, device_scale_factor=1):
 
 if typing.TYPE_CHECKING:
     from .connection import BrowserClient
+    from .network_state import _OfflinePage
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +103,7 @@ class Tab:
         self._target = target
         self._browser = browser
         self._download_behavior: list | None = None
+        self._offline_network: _OfflinePage | None = None
         self._initialized = False
         # Cache of {frame target id -> CDP flat-session id} for cross-origin
         # iframe routing; populated lazily by frame_session().
@@ -206,6 +208,11 @@ class Tab:
         await self._ensure_connected()
         command = next(cdp_obj)
         cdp_obj = _resume_command(command, cdp_obj)
+        if self._offline_network is not None and command["method"] in (
+            "Runtime.evaluate",
+            "Runtime.callFunctionOn",
+        ):
+            await self._offline_network.before_script()
         demo = None
         point = None
         params = command.get("params", {})

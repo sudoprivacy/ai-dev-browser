@@ -117,8 +117,47 @@ convenient:
 - **CLI**: `python -m ai_dev_browser.tools.<name> [flags]`
 - **Python**: `from ai_dev_browser.core import <name>`
 
-Because both paths are generated from a single source, parameter
-changes flow to both at once and can't drift. See
+For tests that wait while a real key is held, use
+`async with hold_key(tab, "q"):` from `ai_dev_browser.core.keyboard`.
+The same module exposes `key_down` and `key_up` for explicit phases on a
+selected tab. Use `press_key` for a full press and release, including a single
+printable US keyboard character or a named key. A dispatched key may start
+asynchronous page work. Assert the application result separately.
+
+To verify that an action removes a particular DOM node, capture the element
+first and use `async with element.retain() as original:`. Within the scope,
+`await original.is_connected()` reports whether that exact node is still in
+a document. A destroyed JavaScript context or lost connection raises
+`RetainedElementError` with an `error_code` that describes the condition.
+
+For browser tests, `async with browser.isolated_tab(url) as tab:` creates a
+disposable Chrome context with its own cookies and storage. Wait for the
+initial document or application state after entering the scope. The
+`core.observation` helpers run a supplied action once and return the matched
+response or new tab. Use `expect_navigation_response` to assert the main
+document's HTTP status after a navigation or reload. Use
+`core.interception.pause_request` to hold one original request during a test
+and continue it unchanged. These are Python SDK helpers.
+
+Use `core.interaction.click_once` for a trusted click on a stable element.
+The helper checks the same node again after hover. `touch_once` requires
+the original element and the exact start point in CSS viewport coordinates.
+Check the application's response after either input. Use
+`async with offline(tab):` from `core.network_state` to emulate offline
+network and restore it on exit. The scope reapplies Chrome's native
+navigator state after document replacement and before SDK evaluation.
+Use separate isolated contexts for independently networked pages. Chrome's
+navigator state is renderer-wide, and a new renderer's first inline script
+can still see the default state during the transition.
+
+Use `core.electron_testing.launch_electron_test` to start an isolated local
+Electron test child and bind its renderer tabs to their exact native windows.
+The helper reads native focus, theme, and background and supports normal
+window close. Call `seal_main()` before signing in through the renderer.
+On Windows, a window bound before sealing still supports native visibility,
+focus, and close through its verified handle.
+
+CLI wrappers and their Python tools share one function signature. See
 [cli-steering-engineering](https://github.com/sudoprivacy/cli-steering-engineering) for the
 underlying decorator.
 

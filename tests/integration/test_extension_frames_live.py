@@ -5,17 +5,17 @@ import json
 import os
 from pathlib import Path
 
-from aiohttp import web
 import pytest
+from aiohttp import web
 
-from ai_dev_browser.cdp import dom, input_, page, target
+from ai_dev_browser.cdp import dom, input_, page, runtime, target
+from ai_dev_browser.core import js_evaluate
+from ai_dev_browser.core.browser import browser_start, browser_stop
 from ai_dev_browser.core.connection import (
     BrowserClient,
     connect_extension,
     get_active_tab,
 )
-from ai_dev_browser.core import js_evaluate
-from ai_dev_browser.core.browser import browser_start, browser_stop
 from ai_dev_browser.remote.provision import prepare_managed_extension_profile
 
 
@@ -80,11 +80,16 @@ nested.src='http://grandchild.test:{port}/grandchild';document.body.append(neste
 
 
 async def owned_frame_id(tab):
-    document = await tab.send(dom.get_document(depth=1))
-    node = await tab.send(dom.query_selector(document.node_id, "#review"))
-    owned = await tab.send(dom.describe_node(node_id=node))
-    assert owned.frame_id
-    return str(owned.frame_id)
+    # Chrome can invalidate frontend DOM IDs while the cross-site iframe loads.
+    # Describe the exact owner element through its handle in the parent tab.
+    owner, error = await tab.send(runtime.evaluate("document.querySelector('#review')"))
+    assert error is None and owner.object_id
+    try:
+        owned = await tab.send(dom.describe_node(object_id=owner.object_id))
+        assert owned.frame_id
+        return str(owned.frame_id)
+    finally:
+        await tab.send(runtime.release_object(owner.object_id))
 
 
 async def verify_owned_frames(browser, port, proof):
