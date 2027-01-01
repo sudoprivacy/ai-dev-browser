@@ -179,17 +179,11 @@ async def test_upload_body_stays_bound_to_original_session_and_store(tmp_path, c
         pending = asyncio.create_task(
             http.post(origin + "/files/receive", data=body(), headers=headers(worker))
         )
-        body_wait = asyncio.create_task(first_chunk.wait())
         before = stored_bytes(tmp_path)
         original_control = worker.control.snapshot()
         try:
-            done, _ = await asyncio.wait(
-                {pending, body_wait}, timeout=3, return_when=asyncio.FIRST_COMPLETED
-            )
-            assert done, "neither upload body nor refusal observed"
-            if pending in done:
-                assert change == "initially-unbound"
-            elif change == "session":
+            await asyncio.wait_for(first_chunk.wait(), 3)
+            if change == "session":
                 worker.session = copy(worker.session)
             elif change == "store":
                 worker.files = BrowserFiles(tmp_path / "foreign-files")
@@ -211,10 +205,9 @@ async def test_upload_body_stays_bound_to_original_session_and_store(tmp_path, c
             assert worker.control.snapshot() == original_control
         finally:
             release.set()
-            for task in (body_wait, pending):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(body_wait, pending, return_exceptions=True)
+            if not pending.done():
+                pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
 
 
 @pytest.mark.parametrize("change", ["missing", "foreign"])

@@ -1684,13 +1684,13 @@ class Worker:
             await self._stop_browser()
         self.profile_lease.close()
 
-    def _upload_context(self) -> tuple[BrowserSession, BrowserFiles]:
+    def _upload_context(self) -> tuple[BrowserSession | None, BrowserFiles]:
         if (
             self.personal_reference is not None
             or self.session is None
             or self.session.files is not self.files
         ):
-            raise ControlError("browser_file_transfer_not_supported")
+            return None, self.files
         return self.session, self.files
 
     async def receive_file(
@@ -1702,7 +1702,7 @@ class Worker:
         data,
         *,
         before_effect=None,
-        upload_context: tuple[BrowserSession, BrowserFiles] | None = None,
+        upload_context: tuple[BrowserSession | None, BrowserFiles] | None = None,
     ):
         self.require_host_assertion(before_effect)
         expected_session, expected_store = (
@@ -1711,7 +1711,11 @@ class Worker:
 
         async def receive():
             session, store = self._upload_context()
-            if session is not expected_session or store is not expected_store:
+            if (
+                session is None
+                or session is not expected_session
+                or store is not expected_store
+            ):
                 raise ControlError("browser_file_transfer_not_supported")
             return store.receive(name, data)
 
@@ -2141,6 +2145,8 @@ def application(
             request, {"kind": "receive-file", "name": name}
         )
         epoch, target_epoch = worker.epochs(context)
+        # Capture even an absent binding: a later attachment cannot adopt the
+        # payload. Keep the existing authorization checks ahead of the refusal.
         upload_context = worker._upload_context()
         _, store = upload_context
         payload = bytearray()
