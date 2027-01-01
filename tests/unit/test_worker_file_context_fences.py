@@ -3,11 +3,10 @@
 import asyncio
 import hashlib
 import json
+from copy import copy
 from urllib.parse import quote, unquote
 
 import pytest
-
-from ai_dev_browser.remote.files import BrowserFiles
 from test_worker_file_context import headers
 from test_worker_host_authorization import (
     CurrentAccess,
@@ -15,6 +14,8 @@ from test_worker_host_authorization import (
     with_page,
     worker_at,
 )
+
+from ai_dev_browser.remote.files import BrowserFiles
 
 
 def stored_bytes(root):
@@ -151,6 +152,62 @@ async def test_upload_body_wait_does_not_freeze_old_managed_file_context(
                 "error": "browser_file_transfer_not_supported"
             }
         assert stored_bytes(tmp_path) == before
+
+
+@pytest.mark.parametrize("change", ["none", "session", "store", "initially-unbound"])
+async def test_upload_body_stays_bound_to_original_session_and_store(tmp_path, change):
+    worker, access = await managed(tmp_path)
+    original_store = worker.files
+    if change == "initially-unbound":
+        worker.session.files = None
+    first_chunk, release = asyncio.Event(), asyncio.Event()
+    check = access.check
+
+    async def check_body():
+        await check()
+        if access.assertions == 2:
+            first_chunk.set()
+
+    access.check = check_body
+
+    async def body():
+        yield b"first bytes"
+        await release.wait()
+        yield b"last bytes"
+
+    async with serving(worker, host_authorization=access) as (http, origin):
+        pending = asyncio.create_task(
+            http.post(origin + "/files/receive", data=body(), headers=headers(worker))
+        )
+        before = stored_bytes(tmp_path)
+        original_control = worker.control.snapshot()
+        try:
+            await asyncio.wait_for(first_chunk.wait(), 3)
+            if change == "session":
+                worker.session = copy(worker.session)
+            elif change == "store":
+                worker.files = BrowserFiles(tmp_path / "foreign-files")
+                worker.session.files = worker.files
+            elif change == "initially-unbound":
+                worker.session.files = original_store
+            release.set()
+            async with await asyncio.wait_for(pending, 3) as response:
+                value = await response.json()
+                if change == "none":
+                    assert response.status == 200
+                    assert original_store.path(value["file"]["id"]).read_bytes() == (
+                        b"first byteslast bytes"
+                    )
+                else:
+                    assert response.status == 409
+                    assert value == {"error": "browser_file_transfer_not_supported"}
+                    assert stored_bytes(tmp_path) == before
+            assert worker.control.snapshot() == original_control
+        finally:
+            release.set()
+            if not pending.done():
+                pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
 
 
 @pytest.mark.parametrize("change", ["missing", "foreign"])

@@ -182,13 +182,20 @@ class Element:
         )
         return self._remote_object
 
-    async def apply(self, js_function: str, return_by_value: bool = True):
+    async def apply(
+        self,
+        js_function: str,
+        return_by_value: bool = True,
+        *,
+        await_promise: bool = False,
+    ):
         """Execute JS function on this element and return a plain Python value.
 
         Args:
             js_function: JS function that receives this element as parameter.
                          e.g. '(el) => el.value' or 'function(el) { el.click() }'
             return_by_value: If True, return the JS value. If False, return RemoteObject.
+            await_promise: Wait for a promise returned by the function.
 
         Raises:
             JsEvaluationError: the function threw. Same contract as
@@ -205,6 +212,7 @@ class Element:
                 ],
                 return_by_value=True,
                 user_gesture=True,
+                await_promise=True if await_promise else None,
             )
         )
         if not return_by_value and exception_details is None:
@@ -314,11 +322,29 @@ class Element:
             dom.get_outer_html(backend_node_id=self.backend_node_id)
         )
 
-    async def select_option(self):
-        """Select this option element (for <select> dropdowns)."""
-        await self.apply(
-            "(el) => { el.selected = true; "
-            "el.dispatchEvent(new Event('change', {bubbles: true})); }"
+    async def select_option(self) -> dict:
+        """Select an enabled native option and read back the original selection."""
+        return await self.apply(
+            """async (option) => {
+                if (!option.isConnected || option.localName !== 'option')
+                    return {selected: false, reason: 'expected a connected native option'};
+                const select = option.closest('select');
+                if (!select)
+                    return {selected: false, reason: 'expected a connected native option'};
+                if (select.matches(':disabled') || option.matches(':disabled'))
+                    return {selected: false, reason: 'native select or option is disabled'};
+                if (option.selected) return {selected: true};
+
+                option.selected = true;
+                select.dispatchEvent(new Event('input', {bubbles: true, composed: true}));
+                select.dispatchEvent(new Event('change', {bubbles: true}));
+                await Promise.resolve();
+
+                if (option.isConnected && option.closest('select') === select && option.selected)
+                    return {selected: true};
+                return {selected: false, reason: 'selection did not persist on the original option'};
+            }""",
+            await_promise=True,
         )
 
     async def send_file(self, *paths: str):

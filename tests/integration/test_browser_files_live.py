@@ -347,13 +347,19 @@ async def test_private_worker_staging_native_selection_and_retained_download_aft
     }
     controller = "user-file-fixture"
     calls = []
+    body_waiting, send_rest = asyncio.Event(), asyncio.Event()
+    pending_upload = None
 
     async def authorization(request, original_binding, original_controller, action):
         assert original_binding == binding and original_controller == controller
         calls.append(action["kind"])
+        checks = 0
 
         async def current():
-            return None
+            nonlocal checks
+            checks += 1
+            if action.get("name") == "interrupted.txt" and checks == 2:
+                body_waiting.set()
 
         return current
 
@@ -450,6 +456,24 @@ async def test_private_worker_staging_native_selection_and_retained_download_aft
             (tmp_path / "worker-files-after-native-selection.png").write_bytes(
                 base64.b64decode(image["data"])
             )
+
+            async def delayed_body():
+                yield b"original partial upload"
+                await send_rest.wait()
+                yield b"remaining bytes"
+
+            upload_paths = set(original_store.uploads.rglob("*"))
+            previous_state = (await host({"kind": "state"}))["session"]
+            pending_upload = asyncio.create_task(
+                http.post(
+                    origin + "/files/receive",
+                    data=delayed_body(),
+                    headers=file_headers(
+                        binding, controller, previous_state, name="interrupted.txt"
+                    ),
+                )
+            )
+            await asyncio.wait_for(body_waiting.wait(), 5)
             stopped = await host({"kind": "stop", **epochs()})
             assert stopped["session"]["state"] == "stopped"
             assert worker.session is None and worker.browser is None
@@ -473,6 +497,17 @@ async def test_private_worker_staging_native_selection_and_retained_download_aft
             assert (
                 original_store.path(item["id"], kind="download").read_bytes() == payload
             )
+            reopened = await host(
+                {"kind": "start", "isHeadless": True, "transport": "cdp", **epochs()}
+            )
+            assert reopened["session"]["browserSessionId"] != native_id
+            assert worker.session is not original_session
+            send_rest.set()
+            async with await asyncio.wait_for(pending_upload, 5) as response:
+                assert response.status == 409
+                assert await response.json() == {"error": "stale_browser_operation"}
+            assert set(original_store.uploads.rglob("*")) == upload_paths
+            assert calls.count("receive-file") == 3
             (tmp_path / "worker-file-context-evidence.json").write_text(
                 json.dumps(
                     {
@@ -483,6 +518,10 @@ async def test_private_worker_staging_native_selection_and_retained_download_aft
                         "sameOriginalSessionAndStore": True,
                         "closedUploadRefusal": refusal,
                         "retainedReadAfterNativeClose": True,
+                        "interruptedUploadRefusedAfterReopen": True,
+                        "replacementNativeSessionId": reopened["session"][
+                            "browserSessionId"
+                        ],
                         "hostAuthorizationCalls": calls,
                         "actualChromeWorkerAndTcp": True,
                         "hostPrincipalsAreFixtures": True,
@@ -491,5 +530,9 @@ async def test_private_worker_staging_native_selection_and_retained_download_aft
                 )
             )
     finally:
+        send_rest.set()
+        if pending_upload is not None and not pending_upload.done():
+            pending_upload.cancel()
+            await asyncio.gather(pending_upload, return_exceptions=True)
         await runner.cleanup()
         await website_runner.cleanup()
