@@ -1,4 +1,4 @@
-"""Chrome can exit between a child poll and the OS process identity check."""
+"""A released port and a missing OS identity do not prove a tracked child exited."""
 
 import subprocess
 import sys
@@ -9,7 +9,7 @@ from ai_dev_browser.core import browser
 
 
 @pytest.mark.parametrize("sent", [True, False], ids=["graceful", "fallback"])
-def test_stop_collects_child_exiting_during_identity_check(monkeypatch, sent):
+def test_stop_waits_for_owned_child_when_identity_disappears(monkeypatch, sent):
     async def send_close(*, port):
         return sent
 
@@ -20,16 +20,32 @@ def test_stop_collects_child_exiting_during_identity_check(monkeypatch, sent):
     ) as child:
         browser.remember_child(child)
 
-        def exited_during_check(record):
-            assert record["pid"] == child.pid and child.poll() is None
+        def exit_child():
+            assert child.poll() is None
             child.stdin.close()
             assert child.wait(timeout=10) == 0
+
+        port_checks = 0
+
+        def port_released(*, port):
+            nonlocal port_checks
+            port_checks += 1
+            # The first poll finds the port free while the child is still alive.
+            if port_checks == 2:
+                exit_child()
+            return False
+
+        def identity_gone(record):
+            assert record["pid"] == child.pid
+            if not sent:
+                # The fallback must also reap an exit during its identity check.
+                exit_child()
             return False
 
         monkeypatch.setattr(browser, "graceful_close_browser", send_close)
-        monkeypatch.setattr(browser, "is_port_in_use", lambda *, port: False)
+        monkeypatch.setattr(browser, "is_port_in_use", port_released)
         monkeypatch.setattr(browser._session, "process_info", lambda pid: {"pid": pid})
-        monkeypatch.setattr(browser._session, "same_process", exited_during_check)
+        monkeypatch.setattr(browser._session, "same_process", identity_gone)
         monkeypatch.setattr(browser, "_cleanup_temp_profile", lambda port: None)
         monkeypatch.setattr(browser.registry, "unregister_instance", lambda port: None)
         monkeypatch.setattr(
@@ -40,7 +56,7 @@ def test_stop_collects_child_exiting_during_identity_check(monkeypatch, sent):
         try:
             result = browser._graceful_stop(12345, child.pid)
             assert result["method"] == ("graceful" if sent else "force")
-            assert child.stderr.closed
+            assert child.returncode == 0 and child.stderr.closed
         finally:
             child.stdin.close()
             browser.collect_child(child.pid, timeout=10)

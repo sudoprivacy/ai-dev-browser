@@ -43,20 +43,21 @@ def remember_child(child: subprocess.Popen) -> None:
             _close_child_stderr(child)
 
 
-def collect_child(pid: int, timeout: float = 0.0) -> None:
-    """Reap a direct child without consuming another process owner's exit."""
+def collect_child(pid: int, timeout: float = 0.0) -> bool:
+    """Reap an owned child. Return false if the tracked child has not exited."""
     with _children_lock:
         child = _children.get(pid)
     if child is None:
-        return
+        return True
     try:
         child.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        return
+        return False
     with _children_lock:
         if _children.get(pid) is child:
             del _children[pid]
             _close_child_stderr(child)
+    return True
 
 
 def no_console_options() -> dict:
