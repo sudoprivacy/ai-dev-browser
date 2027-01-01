@@ -22,6 +22,7 @@ from ai_dev_browser.core.observation import (
     expect_response,
 )
 
+from .test_remote_view import wait_for
 from .test_worker_authorization_live import serve
 
 
@@ -53,11 +54,24 @@ async def test_isolated_tab_keeps_sibling_and_original_tabs(scoped_browser):
             response.set_cookie("viewer", user)
         return response
 
+    async def wait_for_viewer_cookie(tab, user):
+        # Chrome can yield the new tab before its initial login has settled.
+        # Read the exact context's cookie before issuing the next navigation.
+        await wait_for(
+            lambda: browser.connection.send(
+                cdp.storage.get_cookies(browser_context_id=tab.browser_context_id)
+            ),
+            lambda cookies: any(
+                c.name == "viewer" and c.value == user for c in cookies
+            ),
+        )
+
     app = web.Application()
     app.router.add_get("/", handle)
     runner, origin = await serve(app)
     try:
         async with browser.isolated_tab(origin + "/?user=first") as first:
+            await wait_for_viewer_cookie(first, "first")
             await first.get(origin + "/")
             assert await first.evaluate("document.body.innerText") == "first"
             async with browser.isolated_tab(origin + "/?user=second") as second:
@@ -65,6 +79,7 @@ async def test_isolated_tab_keeps_sibling_and_original_tabs(scoped_browser):
                 assert first.browser_context_id != second.browser_context_id
                 assert first.browser_context_id not in contexts_before
                 assert second.browser_context_id not in contexts_before
+                await wait_for_viewer_cookie(second, "second")
                 await second.get(origin + "/")
                 assert await second.evaluate("document.body.innerText") == "second"
                 await first.get(origin + "/")

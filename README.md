@@ -131,7 +131,8 @@ a document. A destroyed JavaScript context or lost connection raises
 `RetainedElementError` with an `error_code` that describes the condition.
 
 For browser tests, `async with browser.isolated_tab(url) as tab:` creates a
-disposable Chrome context with its own cookies and storage. The
+disposable Chrome context with its own cookies and storage. Wait for the
+initial document or application state after entering the scope. The
 `core.observation` helpers run a supplied action once and return the matched
 response or new tab. Use `expect_navigation_response` to assert the main
 document's HTTP status after a navigation or reload. Use

@@ -335,6 +335,8 @@ class BrowserClient:
         The scope owns a separate browser connection so Chrome can dispose of
         the context if creation loses its receipt or the connection drops.
         The caller's existing connection and pages are preserved.
+        Wait for the initial document or application state before using it
+        when a URL is supplied. Chrome can report the target during navigation.
         """
         if (
             self.transport == "extension"
