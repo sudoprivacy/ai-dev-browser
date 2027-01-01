@@ -152,10 +152,12 @@ class RetainedElement:
                 "element_connection_lost",
             )
 
-    async def _send_original(self, command):
+    async def _send_original(self, command, *, timeout: float | None = None):
         self._require_connection()
         try:
-            result = await self._connection.send(command, _is_update=True)
+            result = await self._connection.send(
+                command, _is_update=True, timeout=timeout, reconnect=False
+            )
         except ProtocolException as error:
             self._require_connection()
             if (
@@ -191,15 +193,25 @@ class RetainedElement:
                 "Original node has no JavaScript object", "element_context_destroyed"
             )
 
-    async def apply(self, js_function: str, *, await_promise: bool = False):
+    async def apply(
+        self,
+        js_function: str,
+        *,
+        await_promise: bool = False,
+        timeout: float | None = None,
+    ):
         """Run against the original object, even after it is removed from the DOM."""
         if self._closed:
             raise RetainedElementError(
                 "Original element scope has ended", "element_handle_closed"
             )
+
+        async def send(command):
+            return await self._send_original(command, timeout=timeout)
+
         return await settle(
             _apply_to_object(
-                self._send_original,
+                send,
                 self._object_id,
                 js_function,
                 return_by_value=True,

@@ -1,6 +1,7 @@
 """Real Chrome acceptance for scoped browser SDK operations."""
 
 import asyncio
+import json
 
 import pytest
 from aiohttp import web
@@ -10,8 +11,10 @@ from ai_dev_browser.core._tab import _resume_command
 from ai_dev_browser.core._transport import CDPConnection, ProtocolException
 from ai_dev_browser.core.browser import browser_start, browser_stop
 from ai_dev_browser.core.connection import connect_browser
+from ai_dev_browser.core.interaction import InputReadinessError, click_once, touch_once
 from ai_dev_browser.core.interception import pause_request
 from ai_dev_browser.core.navigation import page_goto, page_reload
+from ai_dev_browser.core.network_state import offline
 from ai_dev_browser.core.observation import (
     ObservationError,
     expect_navigation_response,
@@ -140,7 +143,7 @@ async def observed_site(scoped_browser):
 
     async def handle(request):
         if request.path == "/data":
-            tag = request.headers.get("x-fixture", "")
+            tag = request.headers.get("x-fixture", request.query.get("fixture", ""))
             received.append((request.method, tag))
             if tag == "old":
                 started.set()
@@ -445,3 +448,218 @@ async def test_interception_does_not_hide_cleanup_failure_for_live_target(
             assert await tab.evaluate("document.title") == "Fixture"
     assert cleanup.value.code == "interception_cleanup_failed"
     assert await tab.evaluate("document.title") == "Fixture"
+
+
+async def test_offline_network_and_navigator_agree_after_document_replacement(
+    observed_site, tmp_path
+):
+    tab, origin, _, _, received, _ = observed_site
+    file = tmp_path / "offline-guide.html"
+    file.write_text("<title>Offline guide</title>", encoding="utf-8")
+
+    async def probe(page, label):
+        url = json.dumps(origin + "/data?fixture=" + label)
+        script = f"""async () => {{
+            const reached = await fetch({url}, {{
+                cache: 'no-store', mode: 'no-cors',
+            }}).then(() => true, () => false);
+            return [navigator.onLine, reached];
+        }}"""
+        return await page.evaluate(f"({script})()", await_promise=True)
+
+    await tab.get(file.as_uri())
+    assert await probe(tab, "initial") == [True, True]
+    await tab.get("about:blank")
+    original = await tab.send(cdp.page.get_frame_tree())
+    async with tab.browser.isolated_tab(origin + "/") as sibling:
+        async with offline(tab):
+            assert await tab.evaluate("navigator.onLine") is False
+            await tab.get(file.as_uri())
+            replacement = await tab.send(cdp.page.get_frame_tree())
+            assert original.frame.loader_id != replacement.frame.loader_id
+            assert await tab.evaluate("document.title") == "Offline guide"
+            assert await probe(tab, "blocked") == [False, False]
+            assert await probe(sibling, "sibling") == [True, True]
+        assert await probe(tab, "restored") == [True, True]
+    assert received == [("GET", "initial"), ("GET", "sibling"), ("GET", "restored")]
+
+
+async def test_cancelled_offline_scope_restores_browser_network(observed_site):
+    tab, _, _, _, received, _ = observed_site
+    ready = asyncio.Event()
+
+    async def hold():
+        async with offline(tab):
+            assert await tab.evaluate("navigator.onLine") is False
+            ready.set()
+            await asyncio.Future()
+
+    task = asyncio.create_task(hold())
+    try:
+        await asyncio.wait_for(ready.wait(), 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await tab.evaluate("navigator.onLine") is True
+        assert (
+            await tab.evaluate(
+                "fetch('/data',{headers:{'x-fixture':'restored'}}).then(r=>r.text())",
+                await_promise=True,
+            )
+            == "restored"
+        )
+        assert received == [("GET", "restored")]
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def _install_input_fixture(tab):
+    await tab.bring_to_front()
+    await tab.evaluate(
+        """(() => {
+            document.body.innerHTML = `
+              <style>
+                #control,#neighbor { position:absolute; left:40px; top:40px;
+                    width:140px; height:60px; touch-action:none; }
+                #neighbor { left:300px; }
+              </style>
+              <button id="control" data-version="old">Send</button>
+              <button id="neighbor">Other</button>`;
+            window.clicks = [];
+            window.touches = [];
+            window.hoverCount = 0;
+            document.addEventListener('mousedown', e => clicks.push(
+                [e.target.id, e.target.dataset.version || '', e.isTrusted]), true);
+            for (const type of ['touchstart','touchmove','touchend']) {
+                document.addEventListener(type, e => {
+                    const point = e.changedTouches[0];
+                    touches.push([type, e.target.id, point.clientX, point.clientY, e.isTrusted]);
+                }, true);
+            }
+        })()"""
+    )
+    target = await tab.query_selector("#control")
+    assert target is not None
+    return target
+
+
+async def test_strict_selector_waits_for_replacement_then_presses_once(observed_site):
+    tab, *_ = observed_site
+    old = await _install_input_fixture(tab)
+    await tab.evaluate(
+        """(() => {
+            const previous = document.querySelector('#control');
+            previous.disabled = true;
+            setTimeout(() => {
+                const replacement = previous.cloneNode(true);
+                replacement.dataset.version = 'new';
+                replacement.disabled = false;
+                previous.replaceWith(replacement);
+            }, 250);
+        })()"""
+    )
+    await click_once(tab, "#control")
+    assert await tab.evaluate("window.clicks") == [["control", "new", True]]
+    with pytest.raises(InputReadinessError) as detached:
+        await click_once(tab, old, timeout=0.5)
+    assert detached.value.reason == "detached"
+    assert await tab.evaluate("window.clicks") == [["control", "new", True]]
+
+
+@pytest.mark.parametrize("mutation", ["replace", "move", "cover", "clip"])
+async def test_strict_click_refuses_changes_before_press(observed_site, mutation):
+    tab, *_ = observed_site
+    original = await _install_input_fixture(tab)
+    source = {
+        "replace": """const clone = el.cloneNode(true);
+            clone.dataset.version = 'new'; el.replaceWith(clone);""",
+        "move": """el.style.left = '300px'; neighbor.style.left = '40px';""",
+        "cover": """neighbor.style.left = '40px'; neighbor.style.zIndex = '2';""",
+        "clip": """const clip = document.createElement('div');
+            clip.style = 'overflow:hidden;position:absolute;left:40px;top:40px;width:12px;height:12px';
+            document.body.append(clip); clip.append(el);""",
+    }[mutation]
+    await tab.evaluate(
+        f"""(() => {{
+            const el = document.querySelector('#control');
+            el.addEventListener('mouseenter', () => {{ hoverCount++; {source} }}, {{once:true}});
+        }})()"""
+    )
+    with pytest.raises(InputReadinessError) as withheld:
+        await click_once(tab, original, timeout=2)
+    assert withheld.value.reason in {
+        "detached",
+        "target_moved_after_hover",
+        "covered_or_not_hit_target",
+        "clipped",
+    }
+    assert await tab.evaluate("hoverCount") == 1
+    assert await tab.evaluate("window.clicks") == []
+
+
+async def test_strict_touch_waits_for_exact_mapped_point_and_keeps_one_origin(
+    observed_site,
+):
+    tab, *_ = observed_site
+    original = await _install_input_fixture(tab)
+    await tab.send(cdp.emulation.set_touch_emulation_enabled(True, max_touch_points=1))
+    await tab.evaluate(
+        """(() => {
+            const cover = document.createElement('div');
+            cover.id = 'cover';
+            cover.style = 'position:absolute;z-index:10;left:40px;top:40px;width:40px;height:60px';
+            document.body.append(cover);
+        })()"""
+    )
+    with pytest.raises(InputReadinessError):
+        await touch_once(tab, original, (52, 52), timeout=0.3)
+    assert await tab.evaluate("touches") == []
+    await tab.evaluate(
+        "setTimeout(() => document.querySelector('#cover').remove(), 150)"
+    )
+    await touch_once(tab, original, (52, 52), moves=[(58, 57), (63, 63)])
+    touches = await tab.evaluate("touches")
+    assert touches[0] == ["touchstart", "control", 52, 52, True]
+    assert touches[-1] == ["touchend", "control", 63, 63, True]
+    assert [event[0] for event in touches].count("touchstart") == 1
+    assert [event[0] for event in touches].count("touchend") == 1
+    assert all(event[1] == "control" and event[-1] for event in touches)
+
+
+async def test_cancelled_strict_click_keeps_one_press_and_release(
+    observed_site, monkeypatch
+):
+    tab, *_ = observed_site
+    original = await _install_input_fixture(tab)
+    await tab.evaluate(
+        "document.addEventListener('mouseup', e => window.released = e.isTrusted)"
+    )
+    send = tab.send
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(command, *args, **kwargs):
+        first = next(command)
+        result = await send(_resume_command(first, command), *args, **kwargs)
+        if (first.get("params") or {}).get("type") == "mousePressed":
+            entered.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(tab, "send", delayed)
+    task = asyncio.create_task(click_once(tab, original))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        task.cancel()
+        assert await tab.evaluate("window.clicks") == [["control", "old", True]]
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await tab.evaluate("window.released") is True
+        assert await tab.evaluate("window.clicks") == [["control", "old", True]]
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

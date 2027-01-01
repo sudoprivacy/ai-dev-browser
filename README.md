@@ -138,8 +138,22 @@ document's HTTP status after a navigation or reload. Use
 `core.interception.pause_request` to hold one original request during a test
 and continue it unchanged. These are Python SDK helpers.
 
-Because both paths are generated from a single source, parameter
-changes flow to both at once and can't drift. See
+Use `core.interaction.click_once` for a trusted click on a stable element.
+The helper checks the same node again after hover. `touch_once` requires
+the original element and the exact start point in CSS viewport coordinates.
+Check the application's response after either input. Use
+`async with offline(tab):` from `core.network_state` to emulate offline
+network and navigator state in that page through navigation and restore it
+on exit.
+
+Use `core.electron_testing.launch_electron_test` to start an isolated local
+Electron test child and bind its renderer tabs to their exact native windows.
+The helper reads native focus, theme, and background and supports normal
+window close. Call `seal_main()` before signing in through the renderer.
+On Windows, a window bound before sealing still supports native visibility,
+focus, and close through its verified handle.
+
+CLI wrappers and their Python tools share one function signature. See
 [cli-steering-engineering](https://github.com/sudoprivacy/cli-steering-engineering) for the
 underlying decorator.
 
