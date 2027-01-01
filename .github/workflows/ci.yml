@@ -139,6 +139,7 @@ jobs:
             tests/integration/test_scroll_embedded_target.py \
             tests/integration/test_press_key.py \
             tests/integration/test_native_select_live.py \
+            tests/integration/test_scoped_browser_live.py \
             tests/integration/test_type_verified_fill.py \
             tests/integration/test_label_typing.py \
             tests/integration/test_editor_click.py \
