@@ -485,16 +485,45 @@ async def test_offline_network_and_navigator_agree_after_document_replacement(
     await tab.get(file.as_uri())
     assert await probe(tab, "initial") == [True, True]
     await tab.get("about:blank")
+    inline_url = json.dumps(origin + "/data?fixture=inline")
+    file.write_text(
+        "<title>Offline guide</title><script>"
+        f"window.inlineNetworkReached = fetch({inline_url},"
+        "{cache:'no-store',mode:'no-cors'}).then(()=>true,()=>false);</script>",
+        encoding="utf-8",
+    )
     original = await tab.send(cdp.page.get_frame_tree())
+    reader = CDPConnection(tab._connection.websocket_url)
+
+    async def read_native(expression):
+        value, error = await reader.send(
+            cdp.runtime.evaluate(expression, await_promise=True, return_by_value=True)
+        )
+        assert error is None
+        return value.value
+
     async with tab.browser.isolated_tab(origin + "/") as sibling:
         async with offline(tab):
-            assert await tab.evaluate("navigator.onLine") is False
-            await tab.get(file.as_uri())
-            replacement = await tab.send(cdp.page.get_frame_tree())
-            assert original.frame.loader_id != replacement.frame.loader_id
-            assert await tab.evaluate("document.title") == "Offline guide"
-            assert await probe(tab, "blocked") == [False, False]
-            assert await probe(sibling, "sibling") == [True, True]
+            await reader.connect()
+            try:
+                assert await read_native("navigator.onLine") is False
+                await tab.get(file.as_uri())
+                replacement = await tab.send(cdp.page.get_frame_tree())
+                assert original.frame.loader_id != replacement.frame.loader_id
+                await wait_for(
+                    lambda: read_native("typeof window.inlineNetworkReached?.then"),
+                    lambda value: value == "function",
+                )
+                assert await read_native("window.inlineNetworkReached") is False
+                await wait_for(
+                    lambda: read_native("navigator.onLine"),
+                    lambda value: value is False,
+                )
+                assert await tab.evaluate("document.title") == "Offline guide"
+                assert await probe(tab, "blocked") == [False, False]
+                assert await probe(sibling, "sibling") == [True, True]
+            finally:
+                await reader.disconnect()
         assert await probe(tab, "restored") == [True, True]
     assert received == [("GET", "initial"), ("GET", "sibling"), ("GET", "restored")]
 

@@ -144,8 +144,11 @@ The helper checks the same node again after hover. `touch_once` requires
 the original element and the exact start point in CSS viewport coordinates.
 Check the application's response after either input. Use
 `async with offline(tab):` from `core.network_state` to emulate offline
-network and navigator state in that page through navigation and restore it
-on exit.
+network and restore it on exit. The scope reapplies Chrome's native
+navigator state after document replacement and before SDK evaluation.
+Use separate isolated contexts for independently networked pages. Chrome's
+navigator state is renderer-wide, and a new renderer's first inline script
+can still see the default state during the transition.
 
 Use `core.electron_testing.launch_electron_test` to start an isolated local
 Electron test child and bind its renderer tabs to their exact native windows.

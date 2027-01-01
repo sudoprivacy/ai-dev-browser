@@ -118,11 +118,13 @@ class _OfflinePage:
 
 @asynccontextmanager
 async def offline(tab: Tab):
-    """Block this page's network and keep navigator state offline until exit.
+    """Block this page's network and emulate its offline navigator state.
 
-    Use with the Tab already selected in a direct Chrome test. Chrome enforces
-    the network rule. The scope also restores Chrome's navigator override when
-    the page changes documents, including before the next SDK script.
+    Chrome enforces the page's network rule and applies navigator state to
+    its renderer. Use separate browser contexts for independently networked
+    pages. The scope reapplies the native navigator override after document
+    replacement and before SDK evaluation. A new renderer's first inline
+    script can still see Chrome's default state during the transition.
     """
     if getattr(tab.browser, "transport", None) == "extension":
         raise ValueError("offline requires an explicitly selected direct Chrome page")
