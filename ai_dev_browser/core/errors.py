@@ -46,6 +46,10 @@ class InputUnavailableError(SessionError):
         )
 
 
+class RetainedElementError(SessionError):
+    """The original retained DOM context, connection, or scope is unavailable."""
+
+
 class RecordingError(Exception):
     """A recording cannot be used as evidence; repeating stop cannot repair it."""
 

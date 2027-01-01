@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 from ai_dev_browser.cdp import input_ as cdp_input
 
+from ._scope import settle
 from .errors import InputUnavailableError, SessionError
 
 if TYPE_CHECKING:
@@ -151,19 +151,6 @@ async def key_up(tab: Tab, key: str, *, modifiers: int = 0) -> None:
     await _key_event(tab, "keyUp", spec, flags)
 
 
-async def _finish_key_up(tab: Tab, spec: _Key, flags: int) -> None:
-    pending = asyncio.create_task(_key_event(tab, "keyUp", spec, flags))
-    interrupted = False
-    while not pending.done():
-        try:
-            await asyncio.shield(pending)
-        except asyncio.CancelledError:
-            interrupted = True
-    pending.result()
-    if interrupted:
-        raise asyncio.CancelledError
-
-
 @asynccontextmanager
 async def hold_key(tab: Tab, key: str, *, modifiers: int = 0):
     """Hold a key while the caller awaits the app, then release it on the original tab.
@@ -177,7 +164,7 @@ async def hold_key(tab: Tab, key: str, *, modifiers: int = 0):
     failed = False
     try:
         try:
-            await _key_event(tab, "keyDown", spec, flags)
+            await settle(_key_event(tab, "keyDown", spec, flags))
         except InputUnavailableError:
             release = False
             raise
@@ -190,7 +177,7 @@ async def hold_key(tab: Tab, key: str, *, modifiers: int = 0):
             try:
                 if tab.target.target_id != target:
                     raise SessionError("Original key target changed before release")
-                await _finish_key_up(tab, spec, flags)
+                await settle(_key_event(tab, "keyUp", spec, flags))
             except Exception as error:
                 if not failed:
                     raise

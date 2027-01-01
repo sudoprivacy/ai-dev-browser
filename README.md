@@ -124,6 +124,12 @@ selected tab. Use `press_key` for a full press and release, including a single
 printable US keyboard character or a named key. A dispatched key may start
 asynchronous page work. Assert the application result separately.
 
+To verify that an action removes a particular DOM node, capture the element
+first and use `async with element.retain() as original:`. Within the scope,
+`await original.is_connected()` reports whether that exact node is still in
+a document. A destroyed JavaScript context or lost connection raises
+`RetainedElementError` with an `error_code` that describes the condition.
+
 Because both paths are generated from a single source, parameter
 changes flow to both at once and can't drift. See
 [cli-steering-engineering](https://github.com/sudoprivacy/cli-steering-engineering) for the

@@ -235,6 +235,51 @@ async def test_held_key_releases_to_original_target_after_switching_tabs(tab):
     ]
 
 
+async def test_cancel_while_keydown_receipt_is_delayed_releases_once(tab, monkeypatch):
+    import asyncio
+
+    from ai_dev_browser.core._tab import _resume_command
+    from ai_dev_browser.core.keyboard import hold_key
+
+    await _observe_key_phases(tab)
+    sent, allow_receipt = asyncio.Event(), asyncio.Event()
+    send = tab.send
+
+    async def delayed(command, *args, **kwargs):
+        original = next(command)
+        result = await send(_resume_command(original, command), *args, **kwargs)
+        if (original.get("params") or {}).get("type") == "keyDown":
+            sent.set()
+            await allow_receipt.wait()
+        return result
+
+    monkeypatch.setattr(tab, "send", delayed)
+
+    async def hold():
+        async with hold_key(tab, "q"):
+            pytest.fail("cancelled hold should not enter the body")
+
+    task = asyncio.create_task(hold())
+    try:
+        await asyncio.wait_for(sent.wait(), 3)
+        task.cancel()
+        assert await tab.evaluate("window.phases") == [
+            ["keydown", "q", "KeyQ", 81, True]
+        ]
+        allow_receipt.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await tab.evaluate("window.phases") == [
+            ["keydown", "q", "KeyQ", 81, True],
+            ["keyup", "q", "KeyQ", 81, True],
+        ]
+    finally:
+        allow_receipt.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_press_key_enter_fires_real_keycode_and_submits(tab):
     """press_key('Enter') on the focused box must deliver keyCode 13 + a
     keypress, so an ERP-style `keyCode === 13` handler fires — the whole
