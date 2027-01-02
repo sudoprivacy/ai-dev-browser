@@ -19,8 +19,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from .._windows_tests import active_scope, prepare_launch, require_group_profile
 from .config import DEFAULT_DEBUG_PORT, DEFAULT_PROFILE_PREFIX, resolve_viewport
-
 
 logger = logging.getLogger(__name__)
 
@@ -238,8 +238,13 @@ def launch_chrome(
     # same port-named dir it would fail to init the profile and never bind the
     # port ("port not listening after 30s"). The `{prefix}{port}_` prefix keeps
     # the port in the name so browser_stop's glob still finds it to clean up.
+    test_scope = active_scope()
     if user_data_dir is None:
-        user_data_dir = tempfile.mkdtemp(prefix=f"{profile_prefix}{port}_")
+        user_data_dir = tempfile.mkdtemp(
+            prefix=f"{profile_prefix}{port}_", dir=test_scope
+        )
+    if test_scope is not None:
+        require_group_profile(test_scope, user_data_dir)
 
     # Disable session restore by setting Preferences
     # This prevents Chrome from restoring previous tabs on startup
@@ -349,6 +354,9 @@ def _spawn_chrome(
     args: list[str], silent_stderr: bool = False, *, display: str | None = None
 ) -> subprocess.Popen:
     """Shared detached process primitive for CDP and configured-profile startup."""
+    test_scope = active_scope()
+    if test_scope is not None:
+        args = prepare_launch(test_scope, args)
     # Start Chrome process
     try:
         # Use subprocess.Popen on all platforms
