@@ -161,8 +161,11 @@ Run each independent Windows headless Chrome or Edge test group under its
 dedicated Windows account. Use the SID provided for that account.
 
 ```powershell
-python -m ai_dev_browser.windows_tests --test-sid $testAccountSid -- python -m pytest path/to/test_file.py
+$testPython = python -c 'import sys; print(sys.executable)'
+& $testPython -m ai_dev_browser.windows_tests --test-sid $testAccountSid -- $testPython -m pytest path/to/test_file.py
 ```
+
+Use the absolute Python path for the child command so it uses the test environment.
 
 The entry creates a fresh group directory for browser profiles and SDK state.
 It merges existing Chrome feature switches with the startup workaround and

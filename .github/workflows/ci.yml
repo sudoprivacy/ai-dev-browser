@@ -64,7 +64,9 @@ jobs:
         shell: pwsh
         run: |
           $testAccountSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-          uv run python -m ai_dev_browser.windows_tests --test-sid $testAccountSid -- python -m pytest -v tests/integration/test_windows_test_entry_live.py
+          $testPython = uv run python -c 'import sys; print(sys.executable)'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $testPython -m ai_dev_browser.windows_tests --test-sid $testAccountSid -- $testPython -m pytest -v tests/integration/test_windows_test_entry_live.py
 
       - name: Check extension window and ownership contracts
         run: node --test tests/unit/extension_ownership.test.cjs tests/unit/page_view_input.test.cjs tests/unit/semantic_capture.test.cjs
