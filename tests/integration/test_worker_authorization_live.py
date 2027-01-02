@@ -362,6 +362,16 @@ async def test_factory_wait_cannot_move_an_old_call_to_rebound_browser(tmp_path)
         assert worker.browser is None and grants.checked == []
 
 
+async def close_external_tab(browser, target_id):
+    # The close reply acknowledges dispatch. Confirm removal independently
+    # without refreshing the worker's cached targets before the observation.
+    await browser.call("Target.closeTarget", {"targetId": target_id})
+    await wait_for(
+        lambda: browser.call("Target.getTargets"),
+        lambda value: all(t["targetId"] != target_id for t in value["targetInfos"]),
+    )
+
+
 async def test_observe_discovers_remaining_real_tab_after_external_close(tmp_path):
     grants = FixtureGrants()
     async with fixture(tmp_path, grants) as (worker, _host, mcp, agent, website):
@@ -378,7 +388,7 @@ async def test_observe_discovers_remaining_real_tab_after_external_close(tmp_pat
         # closing its tab. This is a real isolated-browser action outside the
         # viewer/tool surface; assertions and subsequent input still use MCP.
         browser = await worker.session._connect_browser()
-        await browser.call("Target.closeTarget", {"targetId": previous})
+        await close_external_tab(browser, previous)
         observed = await mcp("browser_observe", {})
         assert observed["session"]["activeTargetId"] != previous
         await mcp(
@@ -406,15 +416,7 @@ async def test_observe_follows_close_between_discovery_and_pixel_capture(tmp_pat
             await update_targets()
             if not closed:
                 closed = True
-                await browser.call("Target.closeTarget", {"targetId": previous})
-                # Close acknowledges dispatch before the native target has
-                # disappeared. Confirm this precondition through an independent
-                # real browser read, retaining the original published tab list.
-                await wait_for(
-                    lambda: browser.call("Target.getTargets"),
-                    lambda value: previous
-                    not in {target["targetId"] for target in value["targetInfos"]},
-                )
+                await close_external_tab(browser, previous)
                 assert previous in {
                     str(tab._target.target_id) for tab in worker.session.browser.tabs
                 }
