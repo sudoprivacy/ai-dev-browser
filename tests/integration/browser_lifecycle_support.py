@@ -17,6 +17,7 @@ import uuid
 import psutil
 import pytest
 
+from ai_dev_browser._windows_tests import SCOPE_ENV
 from ai_dev_browser.core.extension import extension_dir
 
 
@@ -170,7 +171,7 @@ class LifecycleCLI:
         self.env = {
             k: v for k, v in os.environ.items() if not k.startswith("AI_DEV_BROWSER_")
         }
-        for name in ("AI_DEV_BROWSER_CHROME", "AI_DEV_BROWSER_STARTUP_TIMEOUT"):
+        for name in ("AI_DEV_BROWSER_CHROME", "AI_DEV_BROWSER_STARTUP_TIMEOUT", SCOPE_ENV):
             if name in os.environ:
                 self.env[name] = os.environ[name]
         self.env.update(environment)

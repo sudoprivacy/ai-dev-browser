@@ -10,9 +10,15 @@ import re
 from pathlib import Path
 from typing import Literal
 
+from .._windows_tests import active_scope, require_group_profile
 
 # Base directory for all ai-dev-browser data
-DEFAULT_BASE_DIR = Path("~/.ai-dev-browser").expanduser()
+_WINDOWS_TEST_SCOPE = active_scope()
+DEFAULT_BASE_DIR = (
+    Path("~/.ai-dev-browser").expanduser()
+    if _WINDOWS_TEST_SCOPE is None
+    else _WINDOWS_TEST_SCOPE / "adb-data"
+)
 
 # Profile directories
 DEFAULT_PROFILE_DIR = DEFAULT_BASE_DIR / "profiles"
@@ -281,4 +287,7 @@ def get_workspace_profile_dir(
         workspace: Workspace path. Defaults to os.getcwd().
     """
     slug = get_workspace_slug(workspace)
-    return DEFAULT_PROFILE_DIR / slug / profile_name
+    profile = DEFAULT_PROFILE_DIR / slug / profile_name
+    if _WINDOWS_TEST_SCOPE is not None:
+        require_group_profile(_WINDOWS_TEST_SCOPE, profile)
+    return profile

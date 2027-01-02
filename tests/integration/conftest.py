@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from ai_dev_browser._windows_tests import SCOPE_ENV
 from ai_dev_browser.cdp import runtime, service_worker
 from ai_dev_browser.cdp import target as cdp_target
 from ai_dev_browser.core import cdp_send, connect_browser, get_active_tab, js_evaluate
@@ -94,7 +95,7 @@ def installed_lifecycle_mode(request):
 def cli(tmp_path):
     """Every invocation is a fresh process, with stdout/stderr checked separately."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("AI_DEV_BROWSER_")}
-    for name in ("AI_DEV_BROWSER_CHROME", "AI_DEV_BROWSER_STARTUP_TIMEOUT"):
+    for name in ("AI_DEV_BROWSER_CHROME", "AI_DEV_BROWSER_STARTUP_TIMEOUT", SCOPE_ENV):
         if name in os.environ:
             env[name] = os.environ[name]
     env["AI_DEV_BROWSER_RECORDING_DIR"] = str(tmp_path / "recordings")

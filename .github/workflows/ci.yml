@@ -59,6 +59,13 @@ jobs:
           print(json.dumps(receipt))
           '
 
+      - name: Verify Windows headless browser test entry
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $testAccountSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          uv run python -m ai_dev_browser.windows_tests --test-sid $testAccountSid -- python -m pytest -v tests/integration/test_windows_test_entry_live.py
+
       - name: Check extension window and ownership contracts
         run: node --test tests/unit/extension_ownership.test.cjs tests/unit/page_view_input.test.cjs tests/unit/semantic_capture.test.cjs
 
