@@ -1595,6 +1595,9 @@ def _graceful_stop(port: int, pid: int, timeout: float = 5.0) -> dict:
 
     Returns:
         dict with port, pid, and method used ("graceful" or "force").
+
+    Raises:
+        TimeoutError: Exit is unconfirmed. Keep the profile and registration.
     """
     process_identity = _session.process_info(pid)
     # Try graceful shutdown via CDP. Detect whether we're already inside a
@@ -1642,10 +1645,15 @@ def _graceful_stop(port: int, pid: int, timeout: float = 5.0) -> dict:
             time.sleep(poll_interval)
             elapsed += poll_interval
 
-    # Graceful failed or timed out — force kill
-    if process_identity and _session.same_process(process_identity):
+    # A disappearing process identity is not an exit notification. In
+    # particular Chrome may still be flushing the profile after CDP closes.
+    can_signal = process_identity and _session.same_process(process_identity)
+    if can_signal:
         _kill_process_tree(pid)
-    collect_child(pid)
+    if not collect_child(pid, timeout=timeout) or (
+        can_signal and _session.same_process(process_identity)
+    ):
+        raise TimeoutError("Chrome exit was not confirmed")
     _cleanup_temp_profile(port)
     registry.unregister_instance(port)
     return {"port": port, "pid": pid, "method": "force"}
@@ -1765,6 +1773,13 @@ def browser_stop(
         return {"error": "Please specify port or stop_all"}
 
     stopped = []
+    pending = []
+
+    def stop_one(target_port, target_pid):
+        try:
+            stopped.append(_graceful_stop(target_port, target_pid))
+        except TimeoutError:
+            pending.append({"port": target_port, "pid": target_pid})
 
     if stop_all:
         # Registry-scoped: only Chromes adb launched. A debug Chrome adb didn't
@@ -1775,10 +1790,9 @@ def browser_stop(
             if pid is None or p not in mine:
                 continue
             try:
-                result = _graceful_stop(p, pid)
-                stopped.append(result)
+                stop_one(p, pid)
             except Exception:
-                pass
+                pending.append({"port": p, "pid": pid})
     else:
         owned = registry.lookup(port, _query_chrome_guid(port))
         if not owned and not allow_external:
@@ -1794,9 +1808,17 @@ def browser_stop(
             # and live Chrome GUID were verified above, so ownership is known.
             pid = record["pid"]
         if pid:
-            result = _graceful_stop(port, pid)
-            stopped.append(result)
+            stop_one(port, pid)
 
+    if pending:
+        return _session.failure(
+            "transient",
+            "Chrome exit was not confirmed for all requested browsers",
+            stopped=False,
+            count=len(stopped),
+            browsers=stopped,
+            pending=pending,
+        )
     return {
         "stopped": True,
         "count": len(stopped),

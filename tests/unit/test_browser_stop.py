@@ -60,3 +60,80 @@ def test_stop_waits_for_owned_child_when_identity_disappears(monkeypatch, sent):
         finally:
             child.stdin.close()
             browser.collect_child(child.pid, timeout=10)
+
+
+@pytest.mark.parametrize("all_browsers", [False, True])
+def test_stop_preserves_profile_until_owned_process_exits(monkeypatch, all_browsers):
+    port = 31976
+    cleaned = []
+
+    async def disconnected(**_):
+        return False
+
+    with subprocess.Popen(
+        [sys.executable, "-B", "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as child:
+        browser.remember_child(child)
+        # Chrome has already closed its debugging endpoint. Its process
+        # identity is unavailable during the final profile flush.
+        monkeypatch.setattr(browser, "graceful_close_browser", disconnected)
+        monkeypatch.setattr(browser._session, "process_info", lambda _: None)
+        monkeypatch.setattr(browser, "_query_chrome_guid", lambda _: "owned")
+        monkeypatch.setattr(browser.registry, "lookup", lambda *_: True)
+        monkeypatch.setattr(browser.registry, "registered_ports", lambda: {port})
+        monkeypatch.setattr(browser, "get_pid_on_port", lambda _: child.pid)
+        monkeypatch.setattr(
+            browser, "find_debug_chromes", lambda: [(port, child.pid, None)]
+        )
+        monkeypatch.setattr(browser, "_cleanup_temp_profile", cleaned.append)
+        monkeypatch.setattr(browser.registry, "unregister_instance", cleaned.append)
+        stop = browser._graceful_stop
+        monkeypatch.setattr(
+            browser, "_graceful_stop", lambda p, pid: stop(p, pid, timeout=0.05)
+        )
+        options = {"stop_all": True} if all_browsers else {"port": port}
+        try:
+            result = browser.browser_stop(**options)
+            assert result["stopped"] is False and result["count"] == 0
+            assert result["error_code"] == "transient" and result["retryable"]
+            assert not cleaned and child.poll() is None and not child.stderr.closed
+            child.stdin.close()
+            assert child.wait(timeout=5) == 0
+            result = browser.browser_stop(**options)
+            assert result["stopped"] is True and result["count"] == 1
+            assert cleaned == [port, port] and child.stderr.closed
+        finally:
+            child.stdin.close()
+            browser.collect_child(child.pid, timeout=5)
+
+
+def test_disconnected_close_waits_for_late_child_exit(monkeypatch):
+    async def disconnected(**_):
+        return False
+
+    with subprocess.Popen(
+        [sys.executable, "-B", "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as child:
+        browser.remember_child(child)
+        collect = browser.collect_child
+
+        def final_poll(pid, timeout=0):
+            assert child.poll() is None and pid == child.pid
+            child.stdin.close()
+            return collect(pid, timeout=timeout)
+
+        monkeypatch.setattr(browser, "graceful_close_browser", disconnected)
+        monkeypatch.setattr(browser._session, "process_info", lambda _: None)
+        monkeypatch.setattr(browser, "collect_child", final_poll)
+        monkeypatch.setattr(browser, "_cleanup_temp_profile", lambda _: None)
+        monkeypatch.setattr(browser.registry, "unregister_instance", lambda _: None)
+        try:
+            browser._graceful_stop(31977, child.pid)
+            assert child.returncode == 0 and child.stderr.closed
+        finally:
+            child.stdin.close()
+            collect(child.pid, timeout=5)
