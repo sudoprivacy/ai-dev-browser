@@ -56,6 +56,14 @@ def _exclusive_lock(root: Path, key: str):
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _gif_palette(image: Image.Image) -> Image.Image:
+    """Size the palette to the changed region, up to the GIF limit."""
+    # Pillow 13.1 pads the palette to the requested size. A two-color cursor
+    # would otherwise pay for 256 RGB entries in every local color table.
+    colors = image.getcolors(maxcolors=255)
+    return image.quantize(colors=len(colors) if colors else 256)
+
+
 class _Gif:
     """Encode one frame at a time, retaining only the current frame in memory.
 
@@ -93,9 +101,7 @@ class _Gif:
         ):
             return  # Hold an identical frame for its real elapsed duration.
         if self.pending is None:
-            header, _ = GifImagePlugin.getheader(
-                frame.quantize(colors=256), info={"loop": 0}
-            )
+            header, _ = GifImagePlugin.getheader(_gif_palette(frame), info={"loop": 0})
             for block in header:
                 self.handle.write(block)
         else:
@@ -113,7 +119,7 @@ class _Gif:
             bounds = (0, 0, 1, 1)
         # Only encode changed pixels. A moving cursor on a static page must
         # not consume the 10 MB budget by repeatedly encoding the whole page.
-        encoded = self.pending.crop(bounds).quantize(colors=256)
+        encoded = _gif_palette(self.pending.crop(bounds))
         for block in GifImagePlugin.getdata(
             encoded,
             offset=bounds[:2],
