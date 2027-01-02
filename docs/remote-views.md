@@ -167,6 +167,15 @@ stopped; a failed or canceled return observation retains human control.
 Viewer disconnect never calls `give_back`. A different viewer does not replace
 the controller without an explicit authorized transfer.
 
+For an `input` action a trusted host may supply an additional async
+`before_input_dispatch` assertion to `BrowserSession.action`. It runs once per
+pending page command, including focus, movement and press. Use it for checks
+such as confirming the signed-in account. Keep the original invocation and
+lease checks in `before_effect`. They also run during preparation and again
+after the dispatch assertion, before the final target and socket checks.
+Both assertions return `None` or raise. Cleanup of an already sent press
+still runs if a later check fails. Other actions reject the input-only hook.
+
 Same-tab `BrowserSession.action` navigation (`navigate`, `reload`, `back`,
 `forward`) also advances `targetEpoch` inside the original operation barrier.
 Queued input and cached frames carrying the old version refuse. The same native
@@ -441,6 +450,29 @@ starts no display process. Every browser launch still requires an explicit
 The host can configure a signed managed extension directory and Chrome launch
 arguments. The worker does not change Chrome policy or disable its sandbox by
 default. Cloud containers supply their own deployment policy.
+
+For POSIX workers sharing a network namespace, return
+`LaunchOptions(private_cdp=True)` from the host's `Worker.launch_options`.
+This policy is inherited by isolated siblings. Start with `transport="cdp"`.
+Chrome receives an inherited socket on file descriptors 3 and 4. Page views
+and SDK tabs use separate [flattened CDP sessions](https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-attachToTarget)
+on the same pipe. There is no TCP discovery, attachment by port, or input
+replay after a disconnect. A failed pipe requires an explicit browser restart.
+This mode rejects an extension launch or conflicting debugging flags.
+With Xvfb the worker disables abstract and TCP display sockets and the optional
+RFB server. Keep its filesystem socket in a private /tmp mount. Page viewing,
+window snapshots and input remain available. Give only this worker its profile
+mount. The private Chrome transport does not grant access to the host or AI endpoints.
+
+On macOS a new private worker profile uses the desktop account’s system
+keychain. Keep that account’s home directory and isolate each Agent with its
+own user-data directory. Back up and restore the complete directory, including
+the empty `.adb-macos-keychain` marker. Existing populated profiles without
+the marker retain Chrome’s mock keychain setting. Never add or remove the
+marker by hand, open the same directory with another transport, or roll back
+to a worker that ignores the marker. Changing keychain modes can invalidate
+remembered logins. Use a fresh profile and sign in separately for a deliberate
+transition.
 
 The standalone worker binds loopback by default:
 

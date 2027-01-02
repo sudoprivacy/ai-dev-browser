@@ -32,6 +32,7 @@ from ai_dev_browser.cdp import (
 from ._element import Element, create, filter_recurse
 from ._js import unwrap
 from ._transport import (
+    LocalEndpoint,
     MOUSE_EVENT_TIMEOUT,
     CDPConnection,
     CommandTimeout,
@@ -94,7 +95,7 @@ class Tab:
 
     def __init__(
         self,
-        websocket_url: str,
+        websocket_url: str | LocalEndpoint,
         target: cdp_target.TargetInfo,
         browser: BrowserClient,
     ):
@@ -310,6 +311,12 @@ class Tab:
             return
 
         old_url = self._connection.websocket_url
+        if not isinstance(old_url, str):
+            # A private endpoint is bound to one target. Never switch to a
+            # different target or try TCP recovery after losing it.
+            await self._connection.disconnect()
+            self._initialized = False
+            return
 
         # Check if our target still exists
         my_id = self._target.target_id

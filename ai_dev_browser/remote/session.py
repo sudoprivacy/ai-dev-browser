@@ -14,6 +14,7 @@ from typing import Any
 import aiohttp
 
 from ai_dev_browser.core._transport import MAX_SIZE, ProtocolException
+from ai_dev_browser.core.tabs import wait_for_tab_closed
 
 from .authorized_page import navigation_cookie
 from .cdp import CDP, BrowserViewError
@@ -102,8 +103,11 @@ class BrowserSession:
             logging.getLogger(__name__).warning("Browser debugger detached: %s", params)
             self._frame = None
 
-    async def _refresh(self):
-        await self.browser.update_targets()
+    async def _refresh(self, *, closing=None):
+        if closing is None:
+            await self.browser.update_targets()
+        elif not await wait_for_tab_closed(self.browser, closing):
+            raise ControlError("browser_tab_close_unconfirmed")
         tabs = [
             {
                 "id": str(tab._target.target_id),
@@ -130,24 +134,31 @@ class BrowserSession:
         self._frame = None
         self.control.change_target()
 
-    async def _connect_page(self):
+    async def _open_channel(self, connection):
+        endpoint = connection.websocket_url
+        if not isinstance(endpoint, str):
+            return await endpoint.open()
+        return await self.http.ws_connect(endpoint, max_msg_size=MAX_SIZE)
+
+    async def _open_page(self, target):
+        tab = next(
+            (tab for tab in self.browser.tabs if str(tab._target.target_id) == target),
+            None,
+        )
+        if tab is None:
+            raise ControlError("browser_target_closed")
+
+        def on_event(method, params):
+            if target == self.target_id:
+                self._event(method, params)
+
+        return CDP(await self._open_channel(tab._connection), on_event)
+
+    async def _connect_page(self, *, prepared=None):
         if not self.target_id:
             raise ControlError("browser_target_required")
         if self._page is None:
-            tab = next(
-                (
-                    tab
-                    for tab in self.browser.tabs
-                    if str(tab._target.target_id) == self.target_id
-                ),
-                None,
-            )
-            if tab is None:
-                raise ControlError("browser_target_closed")
-            ws = await self.http.ws_connect(
-                tab._connection.websocket_url, max_msg_size=MAX_SIZE
-            )
-            self._page = CDP(ws, self._event)
+            self._page = prepared or await self._open_page(self.target_id)
             await self._page.call("Page.enable")
             if self._options.timezone:
                 await self._page.call(
@@ -355,9 +366,7 @@ class BrowserSession:
 
     async def _connect_browser(self):
         if self._browser is None:
-            ws = await self.http.ws_connect(
-                self.browser.connection.websocket_url, max_msg_size=MAX_SIZE
-            )
+            ws = await self._open_channel(self.browser.connection)
             self._browser = CDP(ws)
         return self._browser
 
@@ -633,6 +642,7 @@ class BrowserSession:
         action: dict,
         *,
         before_effect=None,
+        before_input_dispatch=None,
     ):
         """Use for selected-page actions; navigation returns its new targetEpoch.
 
@@ -648,12 +658,19 @@ class BrowserSession:
             target_epoch: Current target/document epoch from its last frame.
             action: Existing typed action and its arguments on the selected tab.
             before_effect: Current original host authorization assertion.
+            before_input_dispatch: Additional proof for each non-cleanup page
+                input command. Called before the final host and target checks.
 
         Failure:
             Inspect current state and the original operation after a submitted
             failure. Obtain a fresh frame before new input; never automatically
             resend navigation or input after an uncertain acknowledgement.
+            On browser_input_release_unconfirmed the host must withhold
+            further input and handoff until it closes this browser session.
         """
+
+        if before_input_dispatch is not None and action.get("kind") != "input":
+            raise ControlError("invalid_browser_action")
 
         async def perform():
             kind = action["kind"]
@@ -670,29 +687,38 @@ class BrowserSession:
                 self.control._authorize(actor, epoch, target_epoch, False)
                 if kind == "new-tab":
                     created = await browser.call(
-                        "Target.createTarget", {"url": "about:blank"}
+                        "Target.createTarget",
+                        {"url": "about:blank", "background": True},
                     )
                     await self.browser.update_targets()
-                    await self._select(created["targetId"])
-                    selected_epoch = self.control.target_epoch
-                    page = await self._connect_page()
-                    await check_effect_authorization(before_effect)
-                    self.control._authorize(actor, epoch, selected_epoch, False)
-                    await page.call("Page.bringToFront")
+                    target = created["targetId"]
                 else:
                     target = action["targetId"]
                     if target not in {tab["id"] for tab in tabs}:
                         raise ControlError("browser_target_closed")
-                    if kind == "select-tab":
-                        await self._select(target)
-                        selected_epoch = self.control.target_epoch
-                        page = await self._connect_page()
-                        await check_effect_authorization(before_effect)
-                        self.control._authorize(actor, epoch, selected_epoch, False)
-                        await page.call("Page.bringToFront")
-                    else:
+                    if kind == "close-tab":
                         await browser.call("Target.closeTarget", {"targetId": target})
-                        await self._refresh()
+                        await self._refresh(closing=target)
+                        return
+                # Attachment can block long enough for a human to take control.
+                # Keep the original selection and its event stream until Chrome
+                # acknowledges focus. Never refocus or reissue on a lost reply.
+                switching = target != self.target_id
+                page = (
+                    await self._open_page(target)
+                    if switching
+                    else await self._connect_page()
+                )
+                try:
+                    await check_effect_authorization(before_effect)
+                    self.control._authorize(actor, epoch, target_epoch, False)
+                    await page.call("Page.bringToFront")
+                    if switching:
+                        await self._select(target)
+                        await self._connect_page(prepared=page)
+                finally:
+                    if page is not self._page:
+                        await page.close()
                 return
             page = await self._connect_page()
             await self._configure_downloads(
@@ -742,6 +768,8 @@ class BrowserSession:
                 self.control._authorize(actor, epoch, target_epoch, False)
 
                 async def input_current():
+                    if before_input_dispatch is not None:
+                        await check_effect_authorization(before_input_dispatch)
                     await check_effect_authorization(before_effect)
                     self.control._authorize(actor, epoch, target_epoch, False)
                     if self._page is not page or page.disconnected:
@@ -750,13 +778,24 @@ class BrowserSession:
                 # Input contains awaited focus/position/press steps. Reuse the
                 # original replay guard at each command, on this exact socket.
                 # Pure key/button releases still drain after withdrawal.
-                if not await PageView().input(
-                    _Commands(page, input_current),
-                    action["input"],
-                    width=width,
-                    height=height,
-                    dialog=self._dialog,
-                ):
+                commands = _Commands(page, input_current)
+                try:
+                    accepted = await PageView().input(
+                        commands,
+                        action["input"],
+                        width=width,
+                        height=height,
+                        dialog=self._dialog,
+                    )
+                except (Exception, asyncio.CancelledError):
+                    # Drag may have completed its own release in finally. Leave
+                    # recovery to the host only if the original pair is open.
+                    if commands.release_pending:
+                        raise ControlError(
+                            "browser_input_release_unconfirmed"
+                        ) from None
+                    raise
+                if not accepted:
                     raise ControlError("invalid_browser_input")
             elif kind == "navigate":
                 await self._navigate(
@@ -1115,9 +1154,7 @@ class BrowserSession:
             elif not self._dialog:
                 focused = []
                 for tab in self.browser.tabs:
-                    ws = await self.http.ws_connect(
-                        tab._connection.websocket_url, max_msg_size=MAX_SIZE
-                    )
+                    ws = await self._open_channel(tab._connection)
                     page = CDP(ws)
                     try:
                         result = await page.call(

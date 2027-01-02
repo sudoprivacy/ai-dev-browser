@@ -2,9 +2,12 @@
 
 import os
 import pathlib
+import stat
 from contextlib import ExitStack, contextmanager
 
 from ai_dev_browser.core._session import profile_processes
+
+from .control import ControlError
 
 
 @contextmanager
@@ -53,6 +56,49 @@ class ProfileLease:
                 # links can name an old container hostname after a hard stop.
                 if link.is_symlink():
                     link.unlink()
+
+    def use_macos_keychain(self, profile, *, private_cdp, extra_args):
+        """Choose storage under the lease, before Chrome preferences are seeded."""
+        import pwd
+
+        if self.file.closed:
+            raise ControlError("managed_browser_profile_lease_required")
+        profile = pathlib.Path(profile)
+        marker = profile / ".adb-macos-keychain"
+        try:
+            entry = marker.lstat()
+        except FileNotFoundError:
+            # Existing managed profiles predate native storage. Changing how
+            # Chrome opens one can make every remembered login unreadable.
+            if not private_cdp or any(profile.iterdir()):
+                return False
+            entry = None
+        else:
+            if (
+                not private_cdp
+                or not stat.S_ISREG(entry.st_mode)
+                or entry.st_size
+                or entry.st_nlink != 1
+                or entry.st_uid != os.geteuid()
+            ):
+                raise ControlError("browser_profile_keychain_mismatch")
+
+        if any(
+            arg.lstrip("-").partition("=")[0].lower() == "use-mock-keychain"
+            for arg in extra_args
+        ):
+            raise ControlError("browser_profile_keychain_mismatch")
+        home = os.environ.get("HOME")
+        expected = pathlib.Path(pwd.getpwuid(os.geteuid()).pw_dir)
+        if (
+            not home
+            or not os.path.isabs(home)
+            or pathlib.Path(home).resolve() != expected.resolve()
+        ):
+            raise ControlError("browser_profile_home_mismatch")
+        if entry is None:
+            marker.touch(mode=0o600, exist_ok=False)
+        return True
 
     def close(self):
         self._resources.close()

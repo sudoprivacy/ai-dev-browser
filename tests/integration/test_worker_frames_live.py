@@ -30,12 +30,16 @@ async def child_heading(tab):
 async def test_worker_mcp_child_frames_keep_target_and_control(
     tmp_path, frame_site, transport
 ):
+    await exercise_worker_frames(tmp_path, frame_site, transport, Worker)
+
+
+async def exercise_worker_frames(tmp_path, frame_site, transport, worker_type):
     extension = Path("/opt/browser/extension")
     if transport == "extension" and not (extension / "identity.json").is_file():
         pytest.skip("Signed managed Chrome fixture required")
     proof = {"passed": False, "transport": transport, "actualHttpMcp": True}
     host_token, ai_token = secrets.token_hex(32), secrets.token_hex(32)
-    worker = Worker(
+    worker = worker_type(
         tmp_path / "worker",
         host_token,
         ai_token,
@@ -44,7 +48,7 @@ async def test_worker_mcp_child_frames_keep_target_and_control(
         chrome_args=[
             "--host-resolver-rules=MAP *.test 127.0.0.1",
             "--proxy-server=direct://",
-            *(["--no-sandbox"] if os.name != "nt" else []),
+            *(["--no-sandbox"] if os.name != "nt" and worker_type is Worker else []),
         ],
     )
     runner = web.AppRunner(application(worker))

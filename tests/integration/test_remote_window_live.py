@@ -263,3 +263,45 @@ async def test_native_window_tab_and_unicode_handoff(remote_site, transport, tmp
             os.environ.pop("DISPLAY", None)
         else:
             os.environ["DISPLAY"] = previous_display
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+async def test_private_displays_never_replace_another_workers_socket(parallel):
+    displays = [XDisplay(width=640, height=480, private=True) for _ in range(2)]
+
+    async def root(display, *args):
+        probe = await asyncio.create_subprocess_exec(
+            "xprop", "-display", display, "-root", *args, stdout=asyncio.subprocess.PIPE
+        )
+        stdout, _ = await asyncio.wait_for(probe.communicate(), 3)
+        assert probe.returncode == 0
+        return stdout
+
+    try:
+        if parallel:
+            left, right = await asyncio.gather(*(d.start() for d in displays))
+        else:
+            left, right = [await d.start() for d in displays]
+        assert left != right
+        for display, tag in ((left, "first"), (right, "second")):
+            await root(display, "-f", "ADB_CHECK", "8s", "-set", "ADB_CHECK", tag)
+        assert b"first" in await root(left, "ADB_CHECK")
+        assert b"second" in await root(right, "ADB_CHECK")
+        await displays[0].close()
+        assert b"second" in await root(right, "ADB_CHECK")
+        assert await displays[0].start() != right
+        assert b"second" in await root(right, "ADB_CHECK")
+    finally:
+        await asyncio.gather(*(d.close() for d in displays))
+
+
+async def test_private_display_reuses_its_number_after_server_crash():
+    display = XDisplay(private=True)
+    try:
+        original = await display.start()
+        display.server.kill()
+        await display.server.wait()
+        await display.close()
+        assert await display.start() == original
+    finally:
+        await display.close()

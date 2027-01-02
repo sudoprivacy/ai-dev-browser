@@ -5,6 +5,7 @@ Both tools/ and package code should import from this module.
 """
 
 import hashlib
+import math
 import os
 import re
 from pathlib import Path
@@ -57,7 +58,7 @@ def resolve_transport(explicit: str | None = None) -> str:
     )
 
 
-# Seconds browser_start waits for Chrome to bind its debug port. The default
+# Seconds for Chrome startup over a debug port or a private pipe. The default
 # covers slow cold-start (fresh profile init + Defender scan + I/O contention);
 # set this env to give a *known-slow* host (a loaded CI runner) more headroom
 # process-wide instead of threading startup_timeout through every call.
@@ -66,16 +67,14 @@ DEFAULT_STARTUP_TIMEOUT = 30.0
 
 
 def resolve_startup_timeout(explicit: float | None = None) -> float:
-    """`explicit` arg → `AI_DEV_BROWSER_STARTUP_TIMEOUT` env → 30s. An unparsable
-    or non-positive env value is ignored (falls through to the default) rather
-    than silently disabling the wait."""
+    """Use the explicit timeout, then a finite positive environment value, then 30s."""
     if explicit is not None:
         return explicit
     raw = os.environ.get(STARTUP_TIMEOUT_ENV, "").strip()
     if raw:
         try:
             val = float(raw)
-            if val > 0:
+            if math.isfinite(val) and val > 0:
                 return val
         except ValueError:
             pass

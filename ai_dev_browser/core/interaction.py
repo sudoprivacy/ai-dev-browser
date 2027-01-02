@@ -56,21 +56,33 @@ _STABLE = """
       return state;
     }
     function frame() {
+      const doc = el.ownerDocument, win = doc.defaultView;
       return new Promise(resolve => {
-        const win = el.ownerDocument.defaultView;
-        const id = win.requestAnimationFrame(() => { win.clearTimeout(timer); resolve(true); });
-        const timer = win.setTimeout(() => {
+        function finish(reason) {
+          win.clearTimeout(timer);
           win.cancelAnimationFrame(id);
-          resolve(false);
-        }, Math.max(0, paintDeadline - performance.now()));
+          win.removeEventListener('blur', blur);
+          doc.removeEventListener('visibilitychange', visibility);
+          resolve(reason);
+        }
+        function blur() { finish('unfocused'); }
+        function visibility() { finish('hidden'); }
+        const id = win.requestAnimationFrame(() => finish(null));
+        const timer = win.setTimeout(
+          () => finish('not_painting'), Math.max(0, paintDeadline - performance.now())
+        );
+        win.addEventListener('blur', blur);
+        doc.addEventListener('visibilitychange', visibility);
       });
     }
     let current = snapshot();
     if (!current.actionable) return current;
-    if (!await frame()) return {reason:snapshot().reason || 'not_painting'};
+    let reason = await frame();
+    if (reason) return {reason};
     const first = snapshot();
     if (!first.actionable) return first;
-    if (!await frame()) return {reason:snapshot().reason || 'not_painting'};
+    reason = await frame();
+    if (reason) return {reason};
     current = snapshot();
     if (!current.actionable) return current;
     if (JSON.stringify(first.bounds) !== JSON.stringify(current.bounds) ||

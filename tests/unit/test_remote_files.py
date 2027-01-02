@@ -51,6 +51,32 @@ def test_downloads_hide_partial_files_and_fence_replaced_content(tmp_path):
         files.path(first["id"])
 
 
+def test_download_returns_only_the_verified_snapshot(tmp_path, monkeypatch):
+    files = BrowserFiles(tmp_path)
+    target = files.downloads / "sample.bin"
+    target.write_bytes(b"original")
+    files.collect_downloads(settle_seconds=0)
+    (item,) = files.collect_downloads(settle_seconds=0)
+    original_open = type(target).open
+    reads = []
+
+    def track_open(path, mode="r", *args, **kwargs):
+        if path == target and mode == "rb":
+            reads.append(path)
+            if len(reads) == 2:
+                target.write_bytes(b"modified")
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(type(target), "open", track_open)
+    assert files.read_download(item["id"]) == b"original"
+    assert reads == [target]
+    with pytest.raises(ControlError, match="file_changed"):
+        files.read_download(item["id"])
+    upload = files.receive("upload.bin", b"original")
+    with pytest.raises(ControlError, match="not_found"):
+        files.read_download(upload["id"])
+
+
 def test_corrupt_metadata_is_reported_without_resetting_file_data(tmp_path):
     files = BrowserFiles(tmp_path)
     uploaded = files.receive("report.txt", b"preserve this")

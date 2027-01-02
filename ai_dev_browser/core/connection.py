@@ -30,7 +30,7 @@ from ai_dev_browser.cdp import (
 
 from ._scope import settle
 from ._tab import Tab
-from ._transport import CDPConnection
+from ._transport import CDPConnection, LocalEndpoint
 from .config import (
     DEFAULT_DEBUG_HOST,
     DEFAULT_DEBUG_PORT,
@@ -320,9 +320,11 @@ class BrowserClient:
         # Fallback: return last tab
         return self.targets[-1] if self.targets else None
 
+    def _page_endpoint(self, tid: str) -> str | LocalEndpoint:
+        return f"ws://{self.host}:{self.port}/devtools/page/{tid}{self._session_query}"
+
     def _add_tab(self, info: cdp_target.TargetInfo) -> Tab:
-        url = f"ws://{self.host}:{self.port}/devtools/page/{info.target_id}{self._session_query}"
-        tab = Tab(url, target=info, browser=self)
+        tab = Tab(self._page_endpoint(info.target_id), target=info, browser=self)
         self.targets.append(tab)
         return tab
 

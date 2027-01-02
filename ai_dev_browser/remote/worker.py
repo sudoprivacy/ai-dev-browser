@@ -44,6 +44,7 @@ from ai_dev_browser.remote.window_stream import WindowStream
 
 from .existing import ExistingExtension
 from .launch import LaunchOptions
+from .chromium_pipe import ChromePipe
 from .profile_lease import ProfileLease
 from .native_window import NativeWindowError, helper_configuration, process_identity
 from .worker_input import WorkerHostInput
@@ -97,6 +98,7 @@ class Worker:
         self.binding = None
         self.browser = None
         self.pending_launch = None
+        self._pipe = None
         self.session = None
         self.http = None
         self.display = None
@@ -313,7 +315,7 @@ class Worker:
                 "activeTargetId": None,
                 "tabs": [],
             }
-            return self._state_reply(live, controller, is_transitioning=True)
+            return self._state_reply(live, controller, [], is_transitioning=True)
         if self.live_drag and not self.live_drag["gesture"].task.done():
             # A drag owns the operation lock until release. Status reads use
             # its already observed target; they must not deadlock its next
@@ -334,7 +336,22 @@ class Worker:
             await check_effect_authorization(before_effect)
             return await self._current_state(controller, before_effect=before_effect)
 
+    async def collect_downloads(self, *, before_effect=None):
+        # A scan may hash new files and commit the same index as an upload.
+        # Drain it under this browser's operation barrier even on cancellation.
+        return await self.control.run(
+            "ai",
+            self.control.epoch,
+            self.control.target_epoch,
+            lambda: asyncio.to_thread(self.files.collect_downloads),
+            observation=True,
+            before_effect=before_effect,
+        )
+
     async def _current_state(self, controller, *, before_effect=None):
+        # A takeover can begin during disk I/O. Read the live page and control
+        # epochs afterwards, never while holding a nested operation barrier.
+        downloads = await self.collect_downloads(before_effect=before_effect)
         live = (
             await self.session.state(
                 **(
@@ -346,11 +363,11 @@ class Worker:
             if self.session
             else {**self.control.snapshot(), "activeTargetId": None, "tabs": []}
         )
-        reply = self._state_reply(live, controller)
+        reply = self._state_reply(live, controller, downloads)
         await check_effect_authorization(before_effect)
         return reply
 
-    def _state_reply(self, live, controller, *, is_transitioning=False):
+    def _state_reply(self, live, controller, downloads, *, is_transitioning=False):
         return {
             "browserSessionId": self.browser["session_id"]
             if self.browser
@@ -403,6 +420,7 @@ class Worker:
                     self.session
                     and self.display
                     and not is_transitioning
+                    and self._pipe is None
                     and WindowStream.available()
                 ),
                 "persistentProfile": True,
@@ -414,7 +432,7 @@ class Worker:
             "handoff": self.handoff,
             "dialog": live.get("dialog"),
             "fileChooser": live.get("fileChooser"),
-            "downloads": self.files.collect_downloads(),
+            "downloads": downloads,
         }
 
     async def open_window(self):
@@ -433,7 +451,7 @@ class Worker:
     async def open_window_stream(self):
         if not self.display or not self.browser or self.browser["headless"]:
             raise ControlError("browser_window_view_unavailable")
-        if not WindowStream.available():
+        if self._pipe is not None or not WindowStream.available():
             raise ControlError("browser_window_stream_unavailable")
         return await WindowStream(self.display.display).start()
 
@@ -795,12 +813,24 @@ class Worker:
                 raise ControlError("browser_restart_required")
             return
         options = self.launch_options(action)
+        if options.private_cdp and (
+            transport != "cdp" or self.pending_launch or self._pipe
+        ):
+            raise ControlError("private_browser_launch_required")
+        extra_args = [*self.chrome_args, *options.chrome_args]
+        if options.private_cdp and any(
+            arg.lstrip("-").partition("=")[0].lower() == "user-data-dir"
+            for arg in extra_args
+        ):
+            raise ControlError("managed_browser_profile_override")
         width, height = options.size
         if not is_headless and self.display_mode == "x11":
             if os.name == "nt":
                 raise ControlError("managed_window_view_requires_linux")
             if self.display is None:
-                self.display = XDisplay(width=width, height=height)
+                self.display = XDisplay(
+                    width=width, height=height, private=options.private_cdp
+                )
                 await self.display.start()
         await current()
         profile = self.root / "chrome"
@@ -816,7 +846,7 @@ class Worker:
             "chrome_path": self.chrome_path,
             "silent_stderr": True,
             "stealth": options.stealth,
-            "extra_args": [*self.chrome_args, *options.chrome_args],
+            "extra_args": extra_args,
         }
         if options.timezone:
             arguments["timezone"] = options.timezone
@@ -831,6 +861,14 @@ class Worker:
                 "--disable-backgrounding-occluded-windows",
                 "--disable-renderer-backgrounding",
             ]
+        native_keychain = (
+            sys.platform == "darwin"
+            and self.profile_lease.use_macos_keychain(
+                profile,
+                private_cdp=options.private_cdp,
+                extra_args=arguments["extra_args"],
+            )
+        )
         if transport == "extension":
             arguments["user_data_dir"] = str(profile)
             identity = (
@@ -876,6 +914,8 @@ class Worker:
                 "--disable-extensions": None,
                 "--disable-background-networking": None,
             }
+            if native_keychain:
+                arguments["override_default_args"]["--use-mock-keychain"] = None
         await current()
         if self.pending_launch:
             # Explicitly reconnect an owned late launch. Never start a
@@ -893,7 +933,28 @@ class Worker:
             launched = connected
         else:
             self.files.configure_managed_profile(profile)
-            launched = await asyncio.to_thread(browser_start, **arguments)
+            if options.private_cdp:
+                try:
+                    self._pipe = await ChromePipe.start(
+                        profile,
+                        chrome_path=self.chrome_path,
+                        headless=is_headless,
+                        extra_args=arguments["extra_args"],
+                        stealth=options.stealth,
+                        override_default_args=arguments["override_default_args"],
+                        locale=options.locale,
+                        display=arguments.get("display"),
+                    )
+                except BaseException as exc:
+                    if self.display:
+                        await self.display.close()
+                        self.display = None
+                    if not isinstance(exc, Exception):
+                        raise
+                    raise ControlError("browser_start_failed") from exc
+                launched = self._pipe.identity()
+            else:
+                launched = await asyncio.to_thread(browser_start, **arguments)
         if "error" in launched:
             diagnostic = self.root / "launch-failure.json"
             diagnostic.write_text(
@@ -936,11 +997,12 @@ class Worker:
             self.control.error = "browser_restart_requires_observation"
             self.save()
             raise
-        client = await (
-            connect_extension(launched["session_id"])
-            if transport == "extension"
-            else connect_browser(session_id=launched["session_id"])
-        )
+        if self._pipe:
+            client = self._pipe.client
+        elif transport == "extension":
+            client = await connect_extension(launched["session_id"])
+        else:
+            client = await connect_browser(session_id=launched["session_id"])
         self.session = BrowserSession(
             client, self.http, control=self.control, files=self.files, options=options
         )
@@ -974,7 +1036,10 @@ class Worker:
         self.window_viewers.clear()
         self.window_frame = None
         record = self.browser or self.pending_launch
-        if record and not record.get("external_attachment"):
+        if self._pipe:
+            await self._pipe.stop()
+            self._pipe = None
+        elif record and not record.get("external_attachment"):
             session_id = record.get("session_id")
             if not session_id:
                 raise ControlError("managed_browser_reconnect_required")
@@ -1554,29 +1619,6 @@ class Worker:
         await check_effect_authorization(before_effect)
         return reply
 
-    async def _agent_state(self, before_effect):
-        # Session.state already owns the operation barrier while discovering
-        # externally closed tabs. Do not nest another operation lock around it.
-        async with self.lifecycle:
-            if self.session:
-                live = await self.session.state(before_effect=before_effect)
-                return self._state_reply(live, None)
-
-            async def stopped():
-                return self._state_reply(
-                    {**self.control.snapshot(), "activeTargetId": None, "tabs": []},
-                    None,
-                )
-
-            return await self.control.run(
-                "ai",
-                self.control.epoch,
-                self.control.target_epoch,
-                stopped,
-                observation=True,
-                before_effect=before_effect,
-            )
-
     async def agent(self, action, *, before_effect=None):
         """Run a host-bound invocation; tool arguments never supply its guard.
 
@@ -1598,26 +1640,32 @@ class Worker:
             )
         if kind == "start":
             await self.start(action, "ai", before_effect=before_effect)
-            return {"session": await self.state()}
+            return {"session": await self.state(before_effect=before_effect)}
         if kind == "state" or (kind == "observe" and not self.session):
-            state = await self._agent_state(before_effect)
-            return {"session": state}
+            async with self.lifecycle:
+                return {
+                    "session": await self._current_state(
+                        None, before_effect=before_effect
+                    )
+                }
         if not self.session:
             raise ControlError("browser_not_started")
         # The observe tool intentionally discovers the current target/version.
         # It does not refresh stale versions supplied for an action.
         if kind == "observe" and not {"controlEpoch", "targetEpoch"} & action.keys():
-            state = await self._agent_state(before_effect)
-            if not self.session:
-                raise ControlError("browser_not_started")
-            epoch, target_epoch = state["controlEpoch"], state["targetEpoch"]
+            async with self.lifecycle:
+                if not self.session:
+                    raise ControlError("browser_not_started")
+                # Only the final observation needs the download index.
+                state = await self.session.state(before_effect=before_effect)
+                epoch, target_epoch = state["controlEpoch"], state["targetEpoch"]
         else:
             epoch, target_epoch = self.epochs(action)
         if kind == "observe":
             observation = await self.session.observe(
                 epoch, target_epoch, before_effect=before_effect
             )
-            current = await self.state()
+            current = await self.state(before_effect=before_effect)
             if (
                 current["controlEpoch"] != epoch
                 or current["targetEpoch"] != observation["frame"]["targetEpoch"]
@@ -1651,7 +1699,10 @@ class Worker:
         else:
             raise ControlError("invalid_agent_browser_action")
         self.save()
-        return {"session": await self.state(), "result": result}
+        return {
+            "session": await self.state(before_effect=before_effect),
+            "result": result,
+        }
 
     async def reap_viewers(self):
         while True:
@@ -1717,7 +1768,7 @@ class Worker:
                 or store is not expected_store
             ):
                 raise ControlError("browser_file_transfer_not_supported")
-            return store.receive(name, data)
+            return await asyncio.to_thread(store.receive, name, data)
 
         received = await self.control.run(
             controller, epoch, target_epoch, receive, before_effect=before_effect
@@ -2171,14 +2222,7 @@ def application(
         if not isinstance(context.get("fileId"), str):
             raise ControlError("browser_file_not_found")
         await check_effect_authorization(before_effect)
-        path = worker.files.path(context["fileId"], kind="download")
-        data = path.read_bytes()
-        metadata = worker.files.metadata(context["fileId"])
-        if (
-            len(data) != metadata["bytes"]
-            or hashlib.sha256(data).hexdigest() != metadata["sha256"]
-        ):
-            raise ControlError("browser_file_changed")
+        data = await asyncio.to_thread(worker.files.read_download, context["fileId"])
         await check_effect_authorization(before_effect)
         return web.Response(body=data, content_type="application/octet-stream")
 

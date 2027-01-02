@@ -165,26 +165,28 @@ async def tab_close(
     with contextlib.suppress(Exception):
         await tab.close()  # drop our now-dead per-tab socket
 
-    # Re-fetch targets so `remaining` is the live count and we can VERIFY the
-    # close (the old code returned the pre-close count — a failed close read as
-    # success and left the caller acting on a stale/closed tab). Target.closeTarget
-    # is ASYNC — on some platforms (Windows) getTargets briefly still lists the
-    # just-closed target — so poll for it to disappear instead of reading the list
-    # one tick too early (which flaked the close-verify).
-    still_open = True
-    for _ in range(20):  # ~2s at 0.1s
-        await browser.update_targets()
-        still_open = any(
-            getattr(t._target, "target_id", None) == target_id for t in browser.tabs
-        )
-        if not still_open:
-            break
-        await asyncio.sleep(0.1)
+    closed = await wait_for_tab_closed(browser, target_id)
     remaining = len(browser.tabs)
-    if still_open:
+    if not closed:
         return {
             "closed": False,
             "remaining": remaining,
             "error": f"tab {tab_id} did not close (target {target_id} still present)",
         }
     return {"closed": True, "remaining": remaining}
+
+
+async def wait_for_tab_closed(browser: BrowserClient, target_id: str) -> bool:
+    """Verify one submitted close against fresh targets without repeating it.
+
+    Chrome can acknowledge Target.closeTarget before the page disappears.
+    Check immediately and only retry discovery while the exact target remains.
+    On failure the caller must reconcile the live tabs before further input.
+    """
+    for attempt in range(20):
+        if attempt:
+            await asyncio.sleep(0.1)
+        await browser.update_targets()
+        if all(t._target.target_id != target_id for t in browser.tabs):
+            return True
+    return False

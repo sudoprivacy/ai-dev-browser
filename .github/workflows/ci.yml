@@ -44,6 +44,10 @@ jobs:
       - name: Install package
         run: uv sync --extra dev --extra remote --extra record
 
+      - name: Exercise isolated managed Chrome with its native sandbox
+        if: runner.os == 'macOS'
+        run: uv run python -m pytest -v tests/integration/test_private_worker_pipe.py
+
       - name: Record the chosen browser and interpreter
         shell: bash
         run: |

@@ -174,7 +174,8 @@ async def test_confirmation_has_original_twenty_second_read_bound():
         finally:
             cancelled.set()
 
-    started = asyncio.get_running_loop().time()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 20
     try:
         with pytest.raises(ControlError, match="^browser_recording_write_unconfirmed$"):
             await session.confirm_recording_save(
@@ -183,7 +184,9 @@ async def test_confirmation_has_original_twenty_second_read_bound():
                 before_read=allowed,
                 reconcile=reader,
             )
-        assert asyncio.get_running_loop().time() - started >= 20
+        # Match the event loop's absolute deadline. Subtracting two clock
+        # samples can round an on-time wakeup just below 20 seconds.
+        assert loop.time() >= deadline
         assert cancelled.is_set() and len(writes) == 1
         assert record.phase == "storage-unknown"
     finally:
