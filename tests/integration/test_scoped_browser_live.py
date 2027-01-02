@@ -612,6 +612,45 @@ async def test_strict_selector_waits_for_replacement_then_presses_once(observed_
     assert await tab.evaluate("window.clicks") == [["control", "new", True]]
 
 
+async def test_strict_click_waits_for_slow_paints_after_hover(observed_site):
+    tab, *_ = observed_site
+    original = await _install_input_fixture(tab)
+    # Delay delivery of real animation frames after the pointer arrives.
+    # No input or browser actionability response is synthesized.
+    await tab.evaluate(
+        """(() => {
+            const paint = window.requestAnimationFrame.bind(window);
+            window.delayedPaints = 0;
+            document.querySelector('#control').addEventListener('mouseenter', () => {
+                hoverCount++;
+                window.requestAnimationFrame = callback => {
+                    const start = performance.now();
+                    function delayed(timestamp) {
+                        if (performance.now() - start < 150) return paint(delayed);
+                        delayedPaints++;
+                        callback(timestamp);
+                    }
+                    return paint(delayed);
+                };
+            });
+        })()"""
+    )
+    await click_once(tab, original)
+    assert await tab.evaluate("hoverCount") == 1
+    assert await tab.evaluate("delayedPaints") >= 2
+    assert await tab.evaluate("window.clicks") == [["control", "old", True]]
+
+
+async def test_strict_click_withholds_input_without_a_paint(observed_site):
+    tab, *_ = observed_site
+    original = await _install_input_fixture(tab)
+    await tab.evaluate("window.requestAnimationFrame = () => 0; true")
+    with pytest.raises(InputReadinessError) as withheld:
+        await asyncio.wait_for(click_once(tab, original, timeout=0.5), 5)
+    assert withheld.value.reason in {"deadline", "not_painting", "target_not_painting"}
+    assert await tab.evaluate("window.clicks") == []
+
+
 @pytest.mark.parametrize(
     "during_pause", ["stable", "replace", "blur", "hidden", "no-frame"]
 )

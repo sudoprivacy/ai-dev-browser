@@ -55,9 +55,6 @@ _STABLE = """
       }
       return state;
     }
-    // Both paints share the caller's remaining budget. A slow compositor
-    // must not cause another hover, node lookup or pointer dispatch.
-    const until = performance.now() + budgetMs;
     function frame() {
       const doc = el.ownerDocument, win = doc.defaultView;
       return new Promise(resolve => {
@@ -71,7 +68,9 @@ _STABLE = """
         function blur() { finish('unfocused'); }
         function visibility() { finish('hidden'); }
         const id = win.requestAnimationFrame(() => finish(null));
-        const timer = win.setTimeout(() => finish('not_painting'), until - performance.now());
+        const timer = win.setTimeout(
+          () => finish('not_painting'), Math.max(0, paintDeadline - performance.now())
+        );
         win.addEventListener('blur', blur);
         doc.addEventListener('visibilitychange', visibility);
       });
@@ -103,11 +102,14 @@ async def _sample(
     if remaining <= 0:
         raise InputReadinessError("deadline")
     point = None if exact is None else {"x": exact[0], "y": exact[1]}
+    # Both paints share the caller's remaining budget. A slow frame after
+    # hover must not force another pointer move or skip the second sample.
+    budget_ms = int(min(remaining * 1000, 2**31 - 1))
     script = (
         "async el => {"
         + ACTIONABILITY_JS
         + f"const selector = {json.dumps(selector)}, exact = {json.dumps(point)};"
-        + f"const budgetMs = {remaining * 1000};"
+        + f"const paintDeadline = performance.now() + {budget_ms};"
         + _STABLE
         + "}"
     )

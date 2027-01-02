@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 
 from ai_dev_browser.cdp import runtime, target
 
+from .._windows_tests import active_scope
 from ._scope import settle
 from ._transport import CDPConnection, ProtocolException
 from .connection import BrowserClient
@@ -405,6 +406,10 @@ async def launch_electron_test(
             "ELECTRON_RUN_AS_NODE",
         }
     }
+    if active_scope() is not None:
+        raise ElectronTestError(
+            "Use a separate interactive Windows test session for Electron"
+        )
     with TemporaryDirectory(prefix="adb-electron-") as folder:
         root = Path(folder)
         profile = root / "profile"

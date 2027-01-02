@@ -157,6 +157,38 @@ window close. Call `seal_main()` before signing in through the renderer.
 On Windows, a window bound before sealing still supports native visibility,
 focus, and close through its verified handle.
 
+Run each independent Windows headless Chrome or Edge test group under its
+dedicated Windows account. Use the SID provided for that account.
+
+```powershell
+$testPython = python -c 'import sys; print(sys.executable)'
+& $testPython -m ai_dev_browser.windows_tests --test-sid $testAccountSid -- $testPython -m pytest path/to/test_file.py
+```
+
+Use the absolute Python path for the child command so it uses the test environment.
+
+The entry creates a fresh group directory for browser profiles and SDK state.
+It merges existing Chrome feature switches with the startup workaround and
+allows up to three starts per account over any rolling ten minutes, including
+failed starts. A limit error reports when to retry. It checks the local account's
+failed-password count before the command, before each SDK browser start, about
+once per second while the command runs, and at exit. An observed increase blocks
+further SDK starts in the group even if the count later resets, and fails an
+otherwise successful group. A failing test command retains its exit code.
+The account counter is a snapshot. Use Windows security events to audit failures
+that clear between samples.
+The entry reports a profile cleanup failure separately with the leftover path.
+
+For a standalone headless Chrome or Edge test on the dedicated account, merge
+these features into the existing `--disable-features` switch and apply the same
+account-level startup budget.
+
+```text
+--disable-features=AutofillAiWalletPrivatePasses,AutofillAmbientAutofill
+```
+
+Run headed tests and Electron separately on an interactive test desktop.
+
 CLI wrappers and their Python tools share one function signature. See
 [cli-steering-engineering](https://github.com/sudoprivacy/cli-steering-engineering) for the
 underlying decorator.

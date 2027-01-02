@@ -45,3 +45,23 @@ def test_moving_pointer_encodes_small_changes_and_erases_old_positions(tmp_path)
         frame = decoded.convert("RGB")
         assert frame.getpixel((4, 106)) == (238, 242, 247)
         assert frame.getpixel((59 * 8 + 6, 106)) == (37, 99, 235)
+
+
+def test_solid_and_high_color_regions_share_one_recording(tmp_path):
+    solid = Image.new("RGB", (32, 32), "#334455")
+    detail = Image.new("RGB", solid.size)
+    detail.putdata([(x * 8, y * 8, 128) for y in range(32) for x in range(32)])
+    output = tmp_path / "palette.gif"
+    with output.open("wb") as handle:
+        gif = _Gif(handle)
+        for index, frame in enumerate((solid, detail, solid)):
+            gif.push(frame, 100 + index)
+        gif.finish(103)
+
+    with Image.open(output) as decoded:
+        assert decoded.n_frames == 3
+        assert decoded.convert("RGB").tobytes() == solid.tobytes()
+        decoded.seek(1)
+        assert 128 < len(decoded.convert("RGB").getcolors()) <= 256
+        decoded.seek(2)
+        assert decoded.convert("RGB").tobytes() == solid.tobytes()
