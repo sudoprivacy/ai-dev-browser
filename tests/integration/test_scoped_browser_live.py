@@ -612,6 +612,68 @@ async def test_strict_selector_waits_for_replacement_then_presses_once(observed_
     assert await tab.evaluate("window.clicks") == [["control", "new", True]]
 
 
+@pytest.mark.parametrize(
+    "during_pause", ["stable", "replace", "blur", "hidden", "no-frame"]
+)
+async def test_strict_click_waits_for_real_frames_on_the_hovered_node(
+    observed_site, during_pause
+):
+    tab, *_ = observed_site
+    await _install_input_fixture(tab)
+    await tab.evaluate(
+        f"""(() => {{
+            const control = document.querySelector('#control');
+            const pause = {json.dumps(during_pause)};
+            window.moves = 0;
+            document.addEventListener('mousemove', () => moves++, true);
+            window.paints = 0;
+            window.presses = [];
+            document.addEventListener('mousedown', () => presses.push(paints), true);
+            control.addEventListener('mouseenter', () => {{
+                hoverCount++;
+                const frame = window.requestAnimationFrame.bind(window);
+                // Delay delivery until a real frame after the compositor pause.
+                window.requestAnimationFrame = cb => setTimeout(() => {{
+                    if (pause === 'no-frame') return;
+                    if (pause === 'blur') window.dispatchEvent(new Event('blur'));
+                    if (pause === 'hidden') document.dispatchEvent(new Event('visibilitychange'));
+                    if (pause === 'replace') {{
+                        const other = control.cloneNode(true);
+                        other.dataset.version = 'new';
+                        control.replaceWith(other);
+                    }}
+                    frame(t => {{ paints++; cb(t); }});
+                }}, 160);
+                window.cancelAnimationFrame = clearTimeout;
+            }}, {{once:true}});
+        }})()"""
+    )
+    if during_pause == "stable":
+        await click_once(tab, "#control", timeout=3)
+        assert await tab.evaluate("window.clicks") == [["control", "old", True]]
+        assert await tab.evaluate("window.presses") == [2]
+    else:
+        with pytest.raises(InputReadinessError) as refused:
+            await click_once(tab, "#control", timeout=1)
+        if during_pause == "no-frame":
+            assert refused.value.reason in {
+                "deadline",
+                "target_not_painting",
+                "not_painting",
+            }
+        else:
+            assert (
+                refused.value.reason
+                == {
+                    "replace": "detached",
+                    "blur": "unfocused",
+                    "hidden": "hidden",
+                }[during_pause]
+            )
+        assert await tab.evaluate("window.clicks") == []
+    assert await tab.evaluate("[moves, hoverCount]") == [1, 1]
+
+
 @pytest.mark.parametrize("mutation", ["replace", "move", "cover", "clip"])
 async def test_strict_click_refuses_changes_before_press(observed_site, mutation):
     tab, *_ = observed_site
