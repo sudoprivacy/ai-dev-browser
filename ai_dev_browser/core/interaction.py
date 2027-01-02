@@ -59,7 +59,10 @@ _STABLE = """
       return new Promise(resolve => {
         const win = el.ownerDocument.defaultView;
         const id = win.requestAnimationFrame(() => { win.clearTimeout(timer); resolve(true); });
-        const timer = win.setTimeout(() => { win.cancelAnimationFrame(id); resolve(false); }, 100);
+        const timer = win.setTimeout(() => {
+          win.cancelAnimationFrame(id);
+          resolve(false);
+        }, Math.max(0, paintDeadline - performance.now()));
       });
     }
     let current = snapshot();
@@ -87,10 +90,14 @@ async def _sample(
     if remaining <= 0:
         raise InputReadinessError("deadline")
     point = None if exact is None else {"x": exact[0], "y": exact[1]}
+    # Both paints share the caller's remaining budget. A slow frame after
+    # hover must not force another pointer move or skip the second sample.
+    budget_ms = int(min(remaining * 1000, 2**31 - 1))
     script = (
         "async el => {"
         + ACTIONABILITY_JS
         + f"const selector = {json.dumps(selector)}, exact = {json.dumps(point)};"
+        + f"const paintDeadline = performance.now() + {budget_ms};"
         + _STABLE
         + "}"
     )
