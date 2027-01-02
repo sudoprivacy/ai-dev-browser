@@ -14,22 +14,26 @@ class _Commands:
     def __init__(self, page: Any, before_mutation: Assertion) -> None:
         self.page = page
         self.before_mutation = before_mutation
+        self.release_pending = False
 
     async def call(
         self, method: str, params: dict[str, Any] | None = None, timeout: float = 20
     ) -> Any:
         params = params or {}
-        cleanup = (
-            method == "Runtime.releaseObject"
-            or (
-                method == "Input.dispatchMouseEvent"
-                and params.get("type") == "mouseReleased"
-            )
-            or (method == "Input.dispatchKeyEvent" and params.get("type") == "keyUp")
-        )
-        if not cleanup:
+        mouse = method == "Input.dispatchMouseEvent"
+        key = method == "Input.dispatchKeyEvent"
+        phase = params.get("type")
+        release = (mouse and phase == "mouseReleased") or (key and phase == "keyUp")
+        if not release and method != "Runtime.releaseObject":
             await self.before_mutation()
-        return await self.page.call(method, params, timeout=timeout)
+        # A bounded page action holds at most one button or key. Only count a
+        # press after authorization. A timeout can still mean Chrome acted.
+        if (mouse and phase == "mousePressed") or (key and phase == "keyDown"):
+            self.release_pending = True
+        result = await self.page.call(method, params, timeout=timeout)
+        if release:
+            self.release_pending = False
+        return result
 
     async def send(self, command: Any) -> Any:
         return await send_command(self.call, command)

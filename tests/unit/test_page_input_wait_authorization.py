@@ -212,3 +212,50 @@ async def test_dispatch_proof_cannot_be_silently_ignored_on_a_non_input_action()
         await session.action(
             "ai", 0, 0, {"kind": "reload"}, before_input_dispatch=lambda: None
         )
+
+
+@pytest.mark.parametrize(
+    "kind,phase",
+    [
+        ("click", "mouseMoved"),
+        ("click", "mousePressed"),
+        ("click", "mouseReleased"),
+        ("key", "keyDown"),
+        ("key", "keyUp"),
+        ("drag", "mousePressed"),
+        ("drag", "mouseReleased"),
+    ],
+)
+async def test_paired_input_reports_only_unconfirmed_releases(kind, phase):
+    sent = []
+
+    class Page:
+        disconnected = False
+
+        async def call(self, method, params=None, timeout=20):
+            if method == "Page.getLayoutMetrics":
+                return {"cssLayoutViewport": {"clientWidth": 300, "clientHeight": 200}}
+            if method.startswith("Input.dispatch"):
+                sent.append(params["type"])
+                if sent[-1] == phase:
+                    raise TimeoutError("private transport details")
+            return {}
+
+    session = BrowserSession(SimpleNamespace(_automation_target_id="target"), None)
+    session._page = Page()
+    event = {
+        "click": {"kind": "click", "x": 20, "y": 20},
+        "key": {"kind": "key", "key": "Enter"},
+        "drag": {"kind": "drag", "points": [{"x": 20, "y": 20}, {"x": 30, "y": 30}]},
+    }[kind]
+    action = session.action("ai", 0, 0, {"kind": "input", "input": event})
+    if phase == "mouseMoved" or (kind == "drag" and phase == "mousePressed"):
+        # Only drag runs a button release in finally, even on a lost press.
+        with pytest.raises(TimeoutError):
+            await action
+        if kind == "drag":
+            assert sent[-1] == "mouseReleased"
+    else:
+        with pytest.raises(ControlError, match="^browser_input_release_unconfirmed$"):
+            await action
+    assert sent.count(phase) == 1

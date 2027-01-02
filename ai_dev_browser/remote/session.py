@@ -665,6 +665,8 @@ class BrowserSession:
             Inspect current state and the original operation after a submitted
             failure. Obtain a fresh frame before new input; never automatically
             resend navigation or input after an uncertain acknowledgement.
+            On browser_input_release_unconfirmed the host must withhold
+            further input and handoff until it closes this browser session.
         """
 
         if before_input_dispatch is not None and action.get("kind") != "input":
@@ -776,13 +778,24 @@ class BrowserSession:
                 # Input contains awaited focus/position/press steps. Reuse the
                 # original replay guard at each command, on this exact socket.
                 # Pure key/button releases still drain after withdrawal.
-                if not await PageView().input(
-                    _Commands(page, input_current),
-                    action["input"],
-                    width=width,
-                    height=height,
-                    dialog=self._dialog,
-                ):
+                commands = _Commands(page, input_current)
+                try:
+                    accepted = await PageView().input(
+                        commands,
+                        action["input"],
+                        width=width,
+                        height=height,
+                        dialog=self._dialog,
+                    )
+                except (Exception, asyncio.CancelledError):
+                    # Drag may have completed its own release in finally. Leave
+                    # recovery to the host only if the original pair is open.
+                    if commands.release_pending:
+                        raise ControlError(
+                            "browser_input_release_unconfirmed"
+                        ) from None
+                    raise
+                if not accepted:
                     raise ControlError("invalid_browser_input")
             elif kind == "navigate":
                 await self._navigate(
