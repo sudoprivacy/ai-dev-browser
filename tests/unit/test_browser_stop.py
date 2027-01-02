@@ -137,3 +137,67 @@ def test_disconnected_close_waits_for_late_child_exit(monkeypatch):
         finally:
             child.stdin.close()
             collect(child.pid, timeout=5)
+
+
+@pytest.mark.parametrize("late_exit", [True, False], ids=["delayed", "timeout"])
+def test_stop_waits_for_chrome_started_by_another_cli(monkeypatch, late_exit):
+    """The stopping CLI has no Popen handle, even for an owned browser."""
+    actions = []
+
+    async def disconnected(**_):
+        return False
+
+    with subprocess.Popen(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "import sys; print(1, flush=True); sys.stdin.read()",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as child:
+        assert child.stdout.readline().strip() == b"1"
+
+        # Deliberately omit remember_child, as in the separate browser_stop CLI.
+        def terminate(pid):
+            assert pid == child.pid
+            actions.append("signal")
+            return True
+
+        same_process = browser._session.same_process
+
+        def still_running(record):
+            live = same_process(record)
+            if actions and live:
+                actions.append("pending")
+                if late_exit:
+                    child.stdin.close()
+                    assert child.wait(timeout=10) == 0
+            return live
+
+        monkeypatch.setattr(browser, "graceful_close_browser", disconnected)
+        monkeypatch.setattr(browser, "_kill_process_tree", terminate)
+        monkeypatch.setattr(browser._session, "same_process", still_running)
+        monkeypatch.setattr(
+            browser, "_cleanup_temp_profile", lambda _: actions.append("cleanup")
+        )
+        monkeypatch.setattr(
+            browser.registry,
+            "unregister_instance",
+            lambda _: actions.append("unregister"),
+        )
+        try:
+            if late_exit:
+                result = browser._graceful_stop(31978, child.pid, timeout=2)
+                assert result["method"] == "force"
+                assert actions == ["signal", "pending", "cleanup", "unregister"]
+            else:
+                with pytest.raises(TimeoutError):
+                    browser._graceful_stop(31978, child.pid, timeout=0.05)
+                assert actions[:2] == ["signal", "pending"]
+                assert not {"cleanup", "unregister"}.intersection(actions)
+                assert child.poll() is None
+        finally:
+            child.stdin.close()
+            child.wait(timeout=10)

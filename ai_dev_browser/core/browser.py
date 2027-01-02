@@ -1650,10 +1650,16 @@ def _graceful_stop(port: int, pid: int, timeout: float = 5.0) -> dict:
     can_signal = process_identity and _session.same_process(process_identity)
     if can_signal:
         _kill_process_tree(pid)
-    if not collect_child(pid, timeout=timeout) or (
-        can_signal and _session.same_process(process_identity)
-    ):
+    deadline = time.monotonic() + timeout
+    if not collect_child(pid, timeout=timeout):
         raise TimeoutError("Chrome exit was not confirmed")
+    # A separate browser_stop CLI has no child handle to wait on. The OS
+    # can still report the original Chrome after the kill command returns.
+    while can_signal and _session.same_process(process_identity):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Chrome exit was not confirmed")
+        time.sleep(min(0.1, remaining))
     _cleanup_temp_profile(port)
     registry.unregister_instance(port)
     return {"port": port, "pid": pid, "method": "force"}
