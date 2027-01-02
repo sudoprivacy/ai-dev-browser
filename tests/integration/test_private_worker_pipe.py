@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import sys
 import psutil
 import pytest
 
@@ -32,6 +33,8 @@ async def test_private_worker_has_no_debug_listener_or_cross_target_events(tmp_p
             await worker.start({"isHeadless": True, "transport": "cdp"}, "owner")
             process = psutil.Process(worker.browser["pid"])
             assert "--remote-debugging-pipe" in process.cmdline()
+            if sys.platform == "darwin":
+                assert "--use-mock-keychain" not in process.cmdline()
             assert not any(
                 arg.startswith("--remote-debugging-port") for arg in process.cmdline()
             )

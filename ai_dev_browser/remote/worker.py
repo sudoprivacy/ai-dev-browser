@@ -817,6 +817,12 @@ class Worker:
             transport != "cdp" or self.pending_launch or self._pipe
         ):
             raise ControlError("private_browser_launch_required")
+        extra_args = [*self.chrome_args, *options.chrome_args]
+        if options.private_cdp and any(
+            arg.lstrip("-").partition("=")[0].lower() == "user-data-dir"
+            for arg in extra_args
+        ):
+            raise ControlError("managed_browser_profile_override")
         width, height = options.size
         if not is_headless and self.display_mode == "x11":
             if os.name == "nt":
@@ -840,7 +846,7 @@ class Worker:
             "chrome_path": self.chrome_path,
             "silent_stderr": True,
             "stealth": options.stealth,
-            "extra_args": [*self.chrome_args, *options.chrome_args],
+            "extra_args": extra_args,
         }
         if options.timezone:
             arguments["timezone"] = options.timezone
@@ -855,6 +861,14 @@ class Worker:
                 "--disable-backgrounding-occluded-windows",
                 "--disable-renderer-backgrounding",
             ]
+        native_keychain = (
+            sys.platform == "darwin"
+            and self.profile_lease.use_macos_keychain(
+                profile,
+                private_cdp=options.private_cdp,
+                extra_args=arguments["extra_args"],
+            )
+        )
         if transport == "extension":
             arguments["user_data_dir"] = str(profile)
             identity = (
@@ -900,6 +914,8 @@ class Worker:
                 "--disable-extensions": None,
                 "--disable-background-networking": None,
             }
+            if native_keychain:
+                arguments["override_default_args"]["--use-mock-keychain"] = None
         await current()
         if self.pending_launch:
             # Explicitly reconnect an owned late launch. Never start a

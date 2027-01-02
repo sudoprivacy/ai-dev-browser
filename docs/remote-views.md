@@ -464,6 +464,16 @@ RFB server. Keep its filesystem socket in a private /tmp mount. Page viewing,
 window snapshots and input remain available. Give only this worker its profile
 mount. The private Chrome transport does not grant access to the host or AI endpoints.
 
+On macOS a new private worker profile uses the desktop account’s system
+keychain. Keep that account’s home directory and isolate each Agent with its
+own user-data directory. Back up and restore the complete directory, including
+the empty `.adb-macos-keychain` marker. Existing populated profiles without
+the marker retain Chrome’s mock keychain setting. Never add or remove the
+marker by hand, open the same directory with another transport, or roll back
+to a worker that ignores the marker. Changing keychain modes can invalidate
+remembered logins. Use a fresh profile and sign in separately for a deliberate
+transition.
+
 The standalone worker binds loopback by default:
 
 ```sh
